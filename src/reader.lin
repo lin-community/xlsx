@@ -1,0 +1,107 @@
+//! Bounded OOXML `.xlsx` reader: archive validation, entry budgets, and workbook assembly.
+
+fun ReadEntryBytes(archive: ZipArchive, name: String, limits: XlsxLimits, budget: List[I64]) -> List[U8] ! XlsxError {
+	let entry = match archive.Find(name) {
+		.Some(e) => e
+		.None => return .Err(XlsxError.New(.MissingEntry, "missing required entry: " + name))
+	}
+	let remaining = limits.maxTotalBytes - budget[0]
+	if remaining < 0 {
+		return .Err(XlsxError.New(.LimitExceeded, "total decompressed bytes exceed maxTotalBytes"))
+	}
+	var cap = limits.maxEntryBytes
+	if remaining < cap {
+		cap = remaining
+	}
+	let bytes = try archive.ReadEntryWithLimit(entry, cap)
+	if bytes.Len() > limits.maxEntryBytes {
+		return .Err(XlsxError.New(.LimitExceeded, "entry exceeds maxEntryBytes: " + name))
+	}
+	budget[0] += bytes.Len()
+	if budget[0] > limits.maxTotalBytes {
+		return .Err(XlsxError.New(.LimitExceeded, "total decompressed bytes exceed maxTotalBytes"))
+	}
+	.Ok(bytes)
+}
+
+/// Reads `.xlsx` bytes into a `Workbook` using default `XlsxLimits`.
+pub fun Read(data: List[U8]) -> Workbook ! XlsxError {
+	ReadWithLimits(data, XlsxLimits.Default())
+}
+
+/// Reads `.xlsx` bytes into a `Workbook` enforcing explicit ZIP/XML/cell/sheet `limits`.
+pub fun ReadWithLimits(data: List[U8], limits: XlsxLimits) -> Workbook ! XlsxError {
+	if !limits.IsValid() {
+		return .Err(XlsxError.New(.InvalidFormat, "limits must be non-negative"))
+	}
+	let archive = try ZipArchive.Open(data)
+	try archive.ValidateLimits(limits)
+	let budget: List[I64] = [0]
+
+	let ctBytes = try ReadEntryBytes(archive, "[Content_Types].xml", limits, budget)
+	let ctDoc = try ParseXmlBytes(ctBytes, limits, "[Content_Types].xml")
+	_ = try RequireRoot(ctDoc, "Types", "[Content_Types].xml")
+
+	let relsRootBytes = try ReadEntryBytes(archive, "_rels/.rels", limits, budget)
+	let relsRootDoc = try ParseXmlBytes(relsRootBytes, limits, "_rels/.rels")
+	_ = try RequireRoot(relsRootDoc, "Relationships", "_rels/.rels")
+
+	let wbBytes = try ReadEntryBytes(archive, "xl/workbook.xml", limits, budget)
+	let wbDoc = try ParseXmlBytes(wbBytes, limits, "xl/workbook.xml")
+	let sheetRefs = try ParseWorkbookXml(wbDoc)
+	if sheetRefs.Len() > limits.maxSheets {
+		return .Err(XlsxError.New(.LimitExceeded, "sheet count " + sheetRefs.Len().ToString() + " exceeds limit " + limits.maxSheets.ToString()))
+	}
+
+	let wbRelsBytes = try ReadEntryBytes(archive, "xl/_rels/workbook.xml.rels", limits, budget)
+	let wbRelsDoc = try ParseXmlBytes(wbRelsBytes, limits, "xl/_rels/workbook.xml.rels")
+	let rels = try ParseRelsXml(wbRelsDoc)
+
+	var sharedList: List[String] = []
+	var hasShared = false
+	var sharedPath = "xl/sharedStrings.xml"
+	if rels.hasShared {
+		hasShared = true
+		sharedPath = try ResolveTarget("xl", rels.sharedTarget)
+	} else {
+		match archive.Find("xl/sharedStrings.xml") {
+			.Some(_) => {
+				hasShared = true
+				sharedPath = "xl/sharedStrings.xml"
+			}
+			.None => {}
+		}
+	}
+	if hasShared {
+		let ssBytes = try ReadEntryBytes(archive, sharedPath, limits, budget)
+		let ssDoc = try ParseXmlBytes(ssBytes, limits, "xl/sharedStrings.xml")
+		sharedList = try ParseSharedStringsXml(ssDoc)
+	}
+
+	let wbOut = Workbook.New()
+	let cellCounter: List[I64] = [0]
+	var i: I64 = 0
+	for i < sheetRefs.Len() {
+		let ref = sheetRefs[i]
+		var target = ""
+		if ref.relId.Len() > 0 {
+			match rels.byId.Get(ref.relId) {
+				.Some(v) => {
+					target = v
+				}
+				.None => {
+					return .Err(XlsxError.New(.MissingEntry, "relationship not found for sheet: " + ref.relId))
+				}
+			}
+		} else {
+			target = "worksheets/sheet" + (i + 1).ToString() + ".xml"
+		}
+		let path = try ResolveTarget("xl", target)
+		let sheetBytes = try ReadEntryBytes(archive, path, limits, budget)
+		let sheetDoc = try ParseXmlBytes(sheetBytes, limits, path)
+		let sheet = try ParseSheetXml(sheetDoc, ref.name, limits, cellCounter, sharedList)
+		wbOut.sheets.Push(sheet)
+		i += 1
+	}
+	.Ok(wbOut)
+}

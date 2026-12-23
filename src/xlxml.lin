@@ -1,0 +1,224 @@
+//! XML DOM helper routines shared by the XLSX reader modules.
+
+import std.strings
+import xml
+
+fun MapXmlError(e: xml.XmlError, label: String) -> XlsxError {
+	let msg = label + ": " + e.ToString()
+	match e.kind {
+		.UnsupportedEntity => XlsxError.New(.UnsupportedEntity, msg)
+		.LimitExceeded => XlsxError.New(.LimitExceeded, msg)
+		_ => XlsxError.New(.XmlError, msg)
+	}
+}
+
+fun IsLocalName(name: String, local: String) -> Bool {
+	let n = name.Len()
+	let m = local.Len()
+	if n == m { return name == local }
+	if n <= m + 1 { return false }
+	let start = n - m
+	if name.ByteAt(start - 1) != b':' { return false }
+	let bytes = name.Bytes()
+	var i: I64 = 0
+	for i < m {
+		if bytes[start + i] != local.ByteAt(i) { return false }
+		i += 1
+	}
+	true
+}
+
+fun ParseXmlBytes(bytes: List[U8], limits: XlsxLimits, label: String) -> xml.XmlDoc ! XlsxError {
+	var start: I64 = 0
+	if bytes.Len() >= 3 && bytes[0] == 0xEF as U8 && bytes[1] == 0xBB as U8 && bytes[2] == 0xBF as U8 {
+		start = 3
+	}
+	let text = String.FromBytes(bytes[start..bytes.Len()])
+	let xmlLimits = xml.XmlLimits.New(128, 256, limits.maxEntryBytes)
+	match xml.ParseWith(text, xmlLimits) {
+		.Ok(doc) => .Ok(doc)
+		.Err(e) => .Err(MapXmlError(e, label))
+	}
+}
+
+fun RequireRoot(doc: xml.XmlDoc, expected: String, label: String) -> I32 ! XlsxError {
+	let root = doc.root
+	if root == xml.NO_NODE {
+		return .Err(XlsxError.New(.InvalidFormat, label + ": document has no root element"))
+	}
+	match doc.NodeAt(root) {
+		.Some(node) => {
+			match node.kind {
+				.Element => {
+					if !IsLocalName(node.name, expected) {
+						return .Err(XlsxError.New(.InvalidFormat, label + ": expected <" + expected + "> root"))
+					}
+				}
+				_ => return .Err(XlsxError.New(.InvalidFormat, label + ": root is not an element"))
+			}
+		}
+		.None => return .Err(XlsxError.New(.InvalidFormat, label + ": root node out of range"))
+	}
+	.Ok(root)
+}
+
+fun GetAttrLocal(doc: xml.XmlDoc, nodeIdx: I32, local: String) -> ?String {
+	let node = match doc.NodeAt(nodeIdx) {
+		.Some(n) => n
+		.None => return .None
+	}
+	var a = node.firstAttr
+	var guard: I64 = 0
+	let limit = doc.attributes.Len() + 1
+	for a != xml.NO_ATTR && guard < limit {
+		match doc.attributes.Get(a as I64) {
+			.Some(entry) => {
+				if IsLocalName(entry.name, local) { return .Some(entry.value) }
+				a = entry.next
+			}
+			.None => {
+				a = xml.NO_ATTR
+			}
+		}
+		guard += 1
+	}
+	.None
+}
+
+fun FindChildElement(doc: xml.XmlDoc, parentIdx: I32, local: String) -> ?I32 {
+	let parent = match doc.NodeAt(parentIdx) {
+		.Some(n) => n
+		.None => return .None
+	}
+	var c = parent.firstChild
+	var guard: I64 = 0
+	let limit = doc.nodes.Len() + 1
+	for c != xml.NO_NODE && guard < limit {
+		match doc.NodeAt(c) {
+			.Some(child) => {
+				match child.kind {
+					.Element => {
+						if IsLocalName(child.name, local) { return .Some(c) }
+					}
+					_ => {}
+				}
+				c = child.nextSibling
+			}
+			.None => {
+				c = xml.NO_NODE
+			}
+		}
+		guard += 1
+	}
+	.None
+}
+
+fun AppendAllText(doc: xml.XmlDoc, idx: I32, sb: StringBuilder) {
+	let node = match doc.NodeAt(idx) {
+		.Some(n) => n
+		.None => return
+	}
+	match node.kind {
+		.Text => {
+			sb.Append(node.value)
+		}
+		.Cdata => {
+			sb.Append(node.value)
+		}
+		.Element => {
+			var c = node.firstChild
+			var guard: I64 = 0
+			let limit = doc.nodes.Len() + 1
+			for c != xml.NO_NODE && guard < limit {
+				match doc.NodeAt(c) {
+					.Some(child) => {
+						AppendAllText(doc, c, sb)
+						c = child.nextSibling
+					}
+					.None => {
+						c = xml.NO_NODE
+					}
+				}
+				guard += 1
+			}
+		}
+		_ => {}
+	}
+}
+
+fun NodeText(doc: xml.XmlDoc, idx: I32) -> String {
+	match doc.NodeAt(idx) {
+		.Some(node) => {
+			let first = node.firstChild
+			if first == xml.NO_NODE { return "" }
+			match doc.NodeAt(first) {
+				.Some(child) => {
+					match child.kind {
+						.Text => {
+							if child.nextSibling == xml.NO_NODE { return child.value }
+						}
+						.Cdata => {
+							if child.nextSibling == xml.NO_NODE { return child.value }
+						}
+						_ => {}
+					}
+				}
+				.None => {}
+			}
+		}
+		.None => return ""
+	}
+	let sb = StringBuilder.New()
+	AppendAllText(doc, idx, sb)
+	sb.Build()
+}
+
+fun CollectSharedText(doc: xml.XmlDoc, idx: I32, sb: StringBuilder) {
+	let node = match doc.NodeAt(idx) {
+		.Some(n) => n
+		.None => return
+	}
+	match node.kind {
+		.Element => {
+			if IsLocalName(node.name, "rPh") { return }
+			if IsLocalName(node.name, "t") {
+				AppendAllText(doc, idx, sb)
+				return
+			}
+			var c = node.firstChild
+			var guard: I64 = 0
+			let limit = doc.nodes.Len() + 1
+			for c != xml.NO_NODE && guard < limit {
+				match doc.NodeAt(c) {
+					.Some(child) => {
+						CollectSharedText(doc, c, sb)
+						c = child.nextSibling
+					}
+					.None => {
+						c = xml.NO_NODE
+					}
+				}
+				guard += 1
+			}
+		}
+		_ => {}
+	}
+}
+
+fun ParseUnsignedStrict(raw: String) -> ?I64 {
+	let s = raw.Trim()
+	let n = s.Len()
+	if n == 0 { return .None }
+	var acc: I64 = 0
+	var i: I64 = 0
+	for i < n {
+		let b = s.ByteAt(i)
+		if b < b'0' || b > b'9' { return .None }
+		let d = (b - b'0') as I64
+		if acc > 100000000 { return .None }
+		acc = acc * 10 + d
+		if acc > 1000000000 { return .None }
+		i += 1
+	}
+	.Some(acc)
+}

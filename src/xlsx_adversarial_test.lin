@@ -1,0 +1,225 @@
+//! Layer 2 adversarial matrix: ZIP bombs, XXE, missing parts, sparse limits, and path safety.
+
+@file:When(BuildTarget.IS_TEST)
+
+import gzip
+import std.testing
+
+fun TinyWorkbookBytes(t: ^testing.Test, sheetCount: I64, cellCount: I64) -> List[U8] {
+	var wb = Workbook.New()
+	var s: I64 = 0
+	for s < sheetCount {
+		let idx = t.AssertOk(wb.AddSheet("Sheet" + (s + 1).ToString()))
+		var i: I64 = 0
+		for i < cellCount {
+			t.AssertOk(wb.SetCell(idx, i / 4 + 1, i % 4 + 1, .Num((i + 1) as F64)))
+			i += 1
+		}
+		s += 1
+	}
+	t.AssertOk(Write(wb))
+}
+
+fun OneCellWorkbookBytes(t: ^testing.Test) -> List[U8] {
+	var wb = Workbook.New()
+	let s = t.AssertOk(wb.AddSheet("Sheet1"))
+	t.AssertOk(wb.SetCell(s, 1, 1, .Str("ok")))
+	t.AssertOk(Write(wb))
+}
+
+@Test
+fun TestZipBombEntryAndTotalLimits(t: ^testing.Test) {
+	let base = OneCellWorkbookBytes(t)
+
+	// Real high-ratio Deflate bomb entry (64 KiB zeros compress to a few hundred bytes).
+	let zeros = ZeroBytes(65536)
+	let bombZip = t.AssertOk(RebuildZip(base, "", "xl/bomb.bin", zeros, true))
+
+	// Per-entry limit: exact 64 KiB entry exceeds 32 KiB maxEntryBytes.
+	let entryLimits = XlsxLimits.New(32 * 1024, 4 * 1024 * 1024, 1000000, 256)
+	ExpectXlsxErrKind(t, ReadWithLimits(bombZip, entryLimits), .LimitExceeded, "deflate bomb exceeds maxEntryBytes")
+
+	// Total limit: each entry <= 1 MiB but archive total exceeds 48 KiB.
+	let totalLimits = XlsxLimits.New(1024 * 1024, 48 * 1024, 1000000, 256)
+	ExpectXlsxErrKind(t, ReadWithLimits(bombZip, totalLimits), .LimitExceeded, "bomb exceeds maxTotalBytes")
+
+	// Default 32 MiB per-entry cap rejects a raw ZIP declaring 33 MiB before inflating.
+	let rawBomb = BuildRawSingleEntryZip("xl/worksheets/sheet1.xml", [0 as U8], (33 * 1024 * 1024) as U32)
+	ExpectXlsxErrKind(t, Read(rawBomb), .LimitExceeded, "default maxEntryBytes bomb")
+
+	// A real archive within limits still reads cleanly.
+	let okLimits = XlsxLimits.New(1024 * 1024, 4 * 1024 * 1024, 1000000, 256)
+	let wb = ExpectXlsxOk(t, ReadWithLimits(bombZip, okLimits), "bomb archive within limits")
+	t.Equal(wb.CellCount(), 1)
+	t.Equal(wb.sheets[0].Get(1, 1), CellValue.Str("ok"))
+}
+
+@Test
+fun TestMaliciousSharedStringsEntityRejected(t: ^testing.Test) {
+	let sheet = "<?xml version=\"1.0\"?><worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData><row r=\"1\"><c r=\"A1\" t=\"s\"><v>0</v></c></row></sheetData></worksheet>"
+	let xxe = "<?xml version=\"1.0\"?><!DOCTYPE sst [<!ENTITY xxe SYSTEM \"file:///etc/passwd\">]><sst xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><si><t>&xxe;</t></si></sst>"
+	let laughs = "<?xml version=\"1.0\"?><!DOCTYPE sst [<!ENTITY a \"aaaaaaaaaa\"><!ENTITY b \"&a;&a;&a;&a;&a;&a;&a;&a;&a;&a;\">]><sst xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><si><t>&b;</t></si></sst>"
+	let direct = "<sst xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><!ENTITY x \"boom\"><si><t>x</t></si></sst>"
+	let payloads: Slice[String] = [xxe, laughs, direct]
+	var i: I64 = 0
+	for i < payloads.Len() {
+		let zipBytes = t.AssertOk(BuildMinimalXlsx(payloads[i], sheet))
+		ExpectXlsxErrKind(t, Read(zipBytes), .UnsupportedEntity, "malicious sharedStrings entity payload " + i.ToString())
+		i += 1
+	}
+}
+
+@Test
+fun TestMissingRequiredEntries(t: ^testing.Test) {
+	let base = OneCellWorkbookBytes(t)
+	let missing: Slice[String] = ["[Content_Types].xml", "_rels/.rels", "xl/workbook.xml", "xl/_rels/workbook.xml.rels", "xl/sharedStrings.xml", "xl/worksheets/sheet1.xml"]
+	var i: I64 = 0
+	for i < missing.Len() {
+		let broken = t.AssertOk(RebuildZip(base, missing[i], "", [], false))
+		ExpectXlsxErrKind(t, Read(broken), .MissingEntry, "missing " + missing[i])
+		i += 1
+	}
+}
+
+@Test
+fun TestSharedStringIndexAndCoordinatesRejected(t: ^testing.Test) {
+	let shared = "<?xml version=\"1.0\"?><sst xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" count=\"1\" uniqueCount=\"1\"><si><t>only</t></si></sst>"
+
+	let cases: Slice[String] = ["<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData><row r=\"1\"><c r=\"A1\" t=\"s\"><v>1</v></c></row></sheetData></worksheet>", "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData><row r=\"1\"><c r=\"A1\" t=\"s\"><v>-1</v></c></row></sheetData></worksheet>", "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData><row r=\"1\"><c r=\"A1\" t=\"s\"></c></row></sheetData></worksheet>"]
+	var i: I64 = 0
+	for i < cases.Len() {
+		let bytes = t.AssertOk(BuildMinimalXlsx(shared, cases[i]))
+		ExpectXlsxErrKind(t, Read(bytes), .InvalidSharedStringIndex, "shared index case " + i.ToString())
+		i += 1
+	}
+
+	let coordCases: Slice[String] = ["<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData><row r=\"1\"><c r=\"XFE1\"><v>1</v></c></row></sheetData></worksheet>", "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData><row r=\"1\"><c r=\"A0\"><v>1</v></c></row></sheetData></worksheet>", "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData><row r=\"1048577\"><c r=\"A1\"><v>1</v></c></row></sheetData></worksheet>"]
+	i = 0
+	for i < coordCases.Len() {
+		let bytes = t.AssertOk(BuildMinimalXlsx(shared, coordCases[i]))
+		ExpectXlsxErrKind(t, Read(bytes), .InvalidCellRef, "invalid coordinate case " + i.ToString())
+		i += 1
+	}
+
+	let badValueCases: List[String] = ["<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData><row r=\"1\"><c r=\"A1\"><v>abc</v></c></row></sheetData></worksheet>", "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData><row r=\"1\"><c r=\"A1\"><v>NaN</v></c></row></sheetData></worksheet>", "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData><row r=\"1\"><c r=\"A1\" t=\"b\"><v>2</v></c></row></sheetData></worksheet>"]
+	let badValueKinds: List[XlsxErrorKind] = [.InvalidNumber, .InvalidNumber, .InvalidFormat]
+	i = 0
+	for i < badValueCases.Len() {
+		let bytes = t.AssertOk(BuildMinimalXlsx(shared, badValueCases[i]))
+		ExpectXlsxErrKind(t, Read(bytes), badValueKinds[i], "invalid value case " + i.ToString())
+		i += 1
+	}
+
+	let unsupported = "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData><row r=\"1\"><c r=\"A1\" t=\"x\"><v>1</v></c></row></sheetData></worksheet>"
+	ExpectXlsxErrKind(t, Read(t.AssertOk(BuildMinimalXlsx(shared, unsupported))), .UnsupportedCellType, "unsupported cell type")
+
+	let malformed = "<sst xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><si><t>unclosed"
+	ExpectXlsxErrKind(t, Read(t.AssertOk(BuildMinimalXlsx(malformed, SparseSampleXlsxText()))), .XmlError, "malformed xml")
+}
+
+@Test
+fun TestExactLimitBoundaries(t: ^testing.Test) {
+	// 2 sheets x 2 cells = 4 cells.
+	let base = TinyWorkbookBytes(t, 2, 2)
+	let wb = ExpectXlsxOk(t, Read(base), "baseline read")
+	t.Equal(wb.sheets.Len(), 2)
+	t.Equal(wb.CellCount(), 4)
+
+	// Sheet boundary: exact passes, below fails.
+	_ = ExpectXlsxOk(t, ReadWithLimits(base, XlsxLimits.New(33554432, 67108864, 1000000, 2)), "maxSheets exact read")
+	ExpectXlsxErrKind(t, ReadWithLimits(base, XlsxLimits.New(33554432, 67108864, 1000000, 1)), .LimitExceeded, "maxSheets read below")
+	var wb2 = Workbook.New()
+	_ = t.AssertOk(wb2.AddSheet("A"))
+	_ = t.AssertOk(wb2.AddSheet("B"))
+	_ = t.AssertOk(WriteWithLimits(wb2, XlsxLimits.New(33554432, 67108864, 1000000, 2)))
+	ExpectXlsxErrKind(t, WriteWithLimits(wb2, XlsxLimits.New(33554432, 67108864, 1000000, 1)), .LimitExceeded, "maxSheets write below")
+
+	// Cell boundary.
+	_ = ExpectXlsxOk(t, ReadWithLimits(base, XlsxLimits.New(33554432, 67108864, 4, 256)), "maxCells exact read")
+	ExpectXlsxErrKind(t, ReadWithLimits(base, XlsxLimits.New(33554432, 67108864, 3, 256)), .LimitExceeded, "maxCells read below")
+	var wbCells = Workbook.New()
+	let sc = t.AssertOk(wbCells.AddSheet("S"))
+	var i: I64 = 0
+	for i < 4 {
+		t.AssertOk(wbCells.SetCell(sc, 1, i + 1, .Num(i as F64)))
+		i += 1
+	}
+	_ = ExpectXlsxOk(t, WriteWithLimits(wbCells, XlsxLimits.New(33554432, 67108864, 4, 256)), "maxCells exact write")
+	ExpectXlsxErrKind(t, WriteWithLimits(wbCells, XlsxLimits.New(33554432, 67108864, 3, 256)), .LimitExceeded, "maxCells write below")
+
+	// Entry and total ZIP boundaries measured from the produced archive.
+	let archive = t.AssertOk(ZipArchive.Open(base))
+	let entries = archive.Entries()
+	var maxEntry: I64 = 0
+	var total: I64 = 0
+	var k: I64 = 0
+	for k < entries.Len() {
+		let sz = entries[k].uncompressedSize as I64
+		if sz > maxEntry {
+			maxEntry = sz
+		}
+		total += sz
+		k += 1
+	}
+	t.Assert(maxEntry > 0 && total > maxEntry, "archive has multiple bounded entries")
+	_ = ExpectXlsxOk(t, ReadWithLimits(base, XlsxLimits.New(maxEntry, total, 1000000, 256)), "maxEntry/maxTotal exact read")
+	ExpectXlsxErrKind(t, ReadWithLimits(base, XlsxLimits.New(maxEntry - 1, total, 1000000, 256)), .LimitExceeded, "maxEntry-1 read")
+	ExpectXlsxErrKind(t, ReadWithLimits(base, XlsxLimits.New(maxEntry, total - 1, 1000000, 256)), .LimitExceeded, "maxTotal-1 read")
+}
+
+@Test
+fun TestUnsafePathsAndInvalidArchivesRejected(t: ^testing.Test) {
+	let unsafeNames: Slice[String] = ["../evil.xml", "C:/evil.xml", "/abs/evil.xml", "xl\\evil.xml", "xl/a\0b.xml", "xl/a\nb.xml", ""]
+	var i: I64 = 0
+	for i < unsafeNames.Len() {
+		let raw = BuildRawSingleEntryZip(unsafeNames[i], [0 as U8], 1 as U32)
+		ExpectXlsxErrKind(t, Read(raw), .UnsafePath, "unsafe zip entry " + unsafeNames[i])
+		i += 1
+	}
+
+	// Symlink mode bits (S_IFLNK = 0xA000 in upper 16 bits of externalAttr) are rejected.
+	let symRaw = BuildRawSingleEntryZipWithMeta("xl/link.xml", [0 as U8], 1 as U32, 0 as U16, 0xA1FF0000 as U32, ZIP_METHOD_STORE, 0 as U32)
+	ExpectXlsxErrKind(t, Read(symRaw), .UnsafePath, "symlink zip entry rejected")
+
+	// Encrypted entries (flag bit 0 or bit 6) are rejected.
+	let encRaw = BuildRawSingleEntryZipWithMeta("[Content_Types].xml", [0 as U8], 1 as U32, ZIP_FLAG_ENCRYPTED, 0 as U32, ZIP_METHOD_STORE, 0 as U32)
+	ExpectXlsxErrKind(t, Read(encRaw), .ZipError, "encrypted zip entry rejected")
+
+	// Corrupted CRC-32 payload is rejected.
+	let badCrc = BuildRawSingleEntryZipWithMeta("[Content_Types].xml", [0x41 as U8], 1 as U32, 0 as U16, 0 as U32, ZIP_METHOD_STORE, 0x12345678 as U32)
+	ExpectXlsxErrKind(t, Read(badCrc), .ZipError, "crc mismatch rejected")
+
+	// Spoofed-header DEFLATE bomb (header claims 16 bytes, deflate payload inflates to 4096 zeros).
+	let deflated4k = gzip.DeflateCompress(ZeroBytes(4096))
+	let spoofedBomb = BuildRawSingleEntryZipWithMeta("[Content_Types].xml", deflated4k, 16 as U32, 0 as U16, 0 as U32, ZIP_METHOD_DEFLATE, 0 as U32)
+	ExpectXlsxErrKind(t, Read(spoofedBomb), .LimitExceeded, "spoofed deflate bomb rejected")
+
+	// LFH/CD header consistency mismatch (corrupt LFH CRC byte without updating CD).
+	let lfhMismatch = BuildRawSingleEntryZipWithMeta("[Content_Types].xml", [0x41 as U8], 1 as U32, 0 as U16, 0 as U32, ZIP_METHOD_STORE, 0xD3D99E8B as U32)
+	lfhMismatch.Set(14, lfhMismatch[14] ^ 0xFF as U8)
+	ExpectXlsxErrKind(t, Read(lfhMismatch), .ZipError, "LFH/CD CRC mismatch rejected")
+
+	// Relationship target traversal is rejected before opening the target entry.
+	let sheet = "<?xml version=\"1.0\"?><worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData/></worksheet>"
+	let shared = "<?xml version=\"1.0\"?><sst xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" count=\"0\" uniqueCount=\"0\"/>"
+	let badRels = "<?xml version=\"1.0\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"../evil.xml\"/><Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings\" Target=\"sharedStrings.xml\"/></Relationships>"
+	var w = ZipWriter.New()
+	t.AssertOk(w.AddText("[Content_Types].xml", MinimalContentTypes(), ZIP_METHOD_DEFLATE))
+	t.AssertOk(w.AddText("_rels/.rels", MinimalRootRels(), ZIP_METHOD_DEFLATE))
+	t.AssertOk(w.AddText("xl/workbook.xml", MinimalWorkbookXml("Sheet1"), ZIP_METHOD_DEFLATE))
+	t.AssertOk(w.AddText("xl/_rels/workbook.xml.rels", badRels, ZIP_METHOD_DEFLATE))
+	t.AssertOk(w.AddText("xl/sharedStrings.xml", shared, ZIP_METHOD_DEFLATE))
+	t.AssertOk(w.AddText("xl/worksheets/sheet1.xml", sheet, ZIP_METHOD_DEFLATE))
+	let badRelZip = t.AssertOk(w.Finish())
+	ExpectXlsxErrKind(t, Read(badRelZip), .UnsafePath, "relationship target traversal")
+
+	// Truncated / non-ZIP input fails as structured ZipError.
+	ExpectXlsxErrKind(t, Read([]), .ZipError, "empty archive")
+	ExpectXlsxErrKind(t, Read([1 as U8, 2 as U8, 3 as U8]), .ZipError, "short archive")
+	ExpectXlsxErrKind(t, ReadWithLimits(ZeroBytes(128), XlsxLimits.New(-1, 1, 1, 1)), .InvalidFormat, "negative limits read")
+
+	let ok = OneCellWorkbookBytes(t)
+	ExpectXlsxErrKind(t, WriteWithLimits(Workbook.New(), XlsxLimits.New(-1, 1, 1, 1)), .InvalidFormat, "negative limits write")
+	ExpectXlsxErrKind(t, WriteWithLimits(Workbook.New(), XlsxLimits.Default()), .InvalidFormat, "empty workbook write")
+	t.Assert(ok.Len() > 0, "baseline bytes")
+}

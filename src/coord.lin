@@ -1,0 +1,84 @@
+//! 1-based Excel A1 coordinate parsing and formatting (`A1`, `Z1`, `AA1`, `XFD1048576`).
+
+/// Parses an uppercase A1 reference into a 1-based `CellRef`.
+///
+/// Rejects lowercase letters, empty/leading-zero rows, mixed characters, rows above
+/// `1048576`, and columns above `16384` (`XFD`).
+pub fun ParseCellRef(ref: String) -> CellRef ! XlsxError {
+	let n = ref.Len()
+	if n < 2 {
+		return .Err(XlsxError.New(.InvalidCellRef, "cell reference too short: " + ref))
+	}
+	let bytes = ref.Bytes()
+	var i: I64 = 0
+	var col: I64 = 0
+	var letters: I64 = 0
+	for i < n {
+		let b = bytes[i]
+		if b < b'A' || b > b'Z' { break }
+		col = col * 26 + (b - b'A') as I64 + 1
+		if col > MAX_COL {
+			return .Err(XlsxError.New(.InvalidCellRef, "column out of range: " + ref))
+		}
+		letters += 1
+		i += 1
+	}
+	if letters == 0 || i >= n {
+		return .Err(XlsxError.New(.InvalidCellRef, "invalid cell reference: " + ref))
+	}
+	if bytes[i] == b'0' {
+		return .Err(XlsxError.New(.InvalidCellRef, "row must not start with zero: " + ref))
+	}
+	var row: I64 = 0
+	var digits: I64 = 0
+	for i < n {
+		let b = bytes[i]
+		if b < b'0' || b > b'9' {
+			return .Err(XlsxError.New(.InvalidCellRef, "invalid cell reference: " + ref))
+		}
+		row = row * 10 + (b - b'0') as I64
+		if row > MAX_ROW {
+			return .Err(XlsxError.New(.InvalidCellRef, "row out of range: " + ref))
+		}
+		digits += 1
+		i += 1
+	}
+	if digits == 0 || row < 1 {
+		return .Err(XlsxError.New(.InvalidCellRef, "invalid row in cell reference: " + ref))
+	}
+	.Ok(CellRef{ row: row; col: col })
+}
+
+/// Appends the column letters for 1-based `col` to `sb`.
+fun AppendColumnLetters(sb: StringBuilder, col: I64) {
+	var buf: Array[U8, 16] = Array[U8, 16].Zero()
+	var n = col
+	var len: I64 = 0
+	for n > 0 {
+		let rem = (n - 1) % 26
+		buf[len] = b'A' + rem as U8
+		len += 1
+		n = (n - 1) / 26
+	}
+	var i = len - 1
+	for i >= 0 {
+		sb.AppendByte(buf[i])
+		i -= 1
+	}
+}
+
+/// Appends an A1 reference for validated 1-based `(row, col)` to `sb` (no result allocation).
+fun AppendCellRef(sb: StringBuilder, row: I64, col: I64) {
+	AppendColumnLetters(sb, col)
+	sb.AppendI64(row)
+}
+
+/// Formats a validated 1-based `(row, col)` as an A1 reference string.
+pub fun FormatCellRef(row: I64, col: I64) -> String ! XlsxError {
+	if row < 1 || row > MAX_ROW || col < 1 || col > MAX_COL {
+		return .Err(XlsxError.New(.InvalidCellRef, "cell coordinate out of range: row " + row.ToString() + ", col " + col.ToString()))
+	}
+	let sb = StringBuilder.WithCapacity(8)
+	AppendCellRef(sb, row, col)
+	.Ok(sb.Build())
+}

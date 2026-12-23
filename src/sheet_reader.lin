@@ -1,0 +1,405 @@
+//! Worksheet, sharedStrings, workbook, and relationship XML parsing for XLSX reading.
+
+import core.math
+import std.strings
+import xml
+
+const MAX_SHARED_STRINGS: I64 = 1000000
+const MAX_RELATIONSHIPS: I64 = 4096
+
+struct SheetRef {
+	name: String
+	relId: String
+}
+
+struct RelSet {
+	byId: Map[String, String]
+	hasShared: Bool
+	sharedTarget: String
+}
+
+fun ParseCellValue(doc: xml.XmlDoc, cellIdx: I32, shared: List[String]) -> CellValue ! XlsxError {
+	let cellNode = match doc.NodeAt(cellIdx) {
+		.Some(n) => n
+		.None => return .Err(XlsxError.New(.InvalidFormat, "cell node out of range"))
+	}
+	let cellType = match doc.GetAttribute(cellIdx, "t") {
+		.Some(v) => v
+		.None => ""
+	}
+	var formulaPresent = false
+	var formulaText = ""
+	var valuePresent = false
+	var valueText = ""
+	var inlinePresent = false
+	var inlineText = ""
+	var c = cellNode.firstChild
+	var guard: I64 = 0
+	let limit = doc.nodes.Len() + 1
+	for c != xml.NO_NODE && guard < limit {
+		match doc.NodeAt(c) {
+			.Some(child) => {
+				let next = child.nextSibling
+				match child.kind {
+					.Element => {
+						if IsLocalName(child.name, "f") {
+							formulaPresent = true
+							formulaText = NodeText(doc, c)
+						} else if IsLocalName(child.name, "v") {
+							valuePresent = true
+							valueText = NodeText(doc, c)
+						} else if IsLocalName(child.name, "is") {
+							inlinePresent = true
+							let isb = StringBuilder.New()
+							CollectSharedText(doc, c, isb)
+							inlineText = isb.Build()
+						}
+					}
+					_ => {}
+				}
+				c = next
+			}
+			.None => {
+				c = xml.NO_NODE
+			}
+		}
+		guard += 1
+	}
+	if formulaPresent { return .Ok(.Formula(formulaText)) }
+	if cellType == "s" {
+		if !valuePresent {
+			return .Err(XlsxError.New(.InvalidSharedStringIndex, "shared string cell has no <v> index"))
+		}
+		let idx = match ParseUnsignedStrict(valueText) {
+			.Some(v) => v
+			.None => return .Err(XlsxError.New(.InvalidSharedStringIndex, "invalid shared string index: " + valueText))
+		}
+		if idx < 0 || idx >= shared.Len() {
+			return .Err(XlsxError.New(.InvalidSharedStringIndex, "shared string index out of range: " + idx.ToString()))
+		}
+		return .Ok(.Str(shared[idx]))
+	}
+	if cellType == "inlineStr" {
+		if !inlinePresent { return .Ok(.Empty) }
+		return .Ok(.Str(inlineText))
+	}
+	if cellType == "str" {
+		if !valuePresent { return .Ok(.Empty) }
+		return .Ok(.Str(valueText))
+	}
+	if cellType == "b" {
+		if !valuePresent {
+			return .Err(XlsxError.New(.InvalidFormat, "boolean cell has no <v> value"))
+		}
+		let t = valueText.Trim()
+		if t == "1" || t == "true" || t == "TRUE" { return .Ok(.Bool(true)) }
+		if t == "0" || t == "false" || t == "FALSE" { return .Ok(.Bool(false)) }
+		return .Err(XlsxError.New(.InvalidFormat, "invalid boolean cell value: " + valueText))
+	}
+	if cellType == "e" || cellType == "d" {
+		return .Err(XlsxError.New(.UnsupportedCellType, "unsupported cell type: " + cellType))
+	}
+	if cellType != "" && cellType != "n" {
+		return .Err(XlsxError.New(.UnsupportedCellType, "unsupported cell type: " + cellType))
+	}
+	if !valuePresent { return .Ok(.Empty) }
+	let trimmed = valueText.Trim()
+	if trimmed.Len() == 0 { return .Ok(.Empty) }
+	let num = match F64.Parse(trimmed) {
+		.Some(v) => v
+		.None => return .Err(XlsxError.New(.InvalidNumber, "invalid numeric cell value: " + valueText))
+	}
+	if !math.IsFinite(num) {
+		return .Err(XlsxError.New(.InvalidNumber, "non-finite numeric cell value: " + valueText))
+	}
+	.Ok(.Num(num))
+}
+
+fun ParseSharedStringsXml(doc: xml.XmlDoc) -> List[String] ! XlsxError {
+	let rootIdx = try RequireRoot(doc, "sst", "sharedStrings")
+	let root = match doc.NodeAt(rootIdx) {
+		.Some(n) => n
+		.None => return .Err(XlsxError.New(.InvalidFormat, "sst root out of range"))
+	}
+	let out: List[String] = []
+	var c = root.firstChild
+	var guard: I64 = 0
+	let limit = doc.nodes.Len() + 1
+	for c != xml.NO_NODE && guard < limit {
+		match doc.NodeAt(c) {
+			.Some(child) => {
+				let next = child.nextSibling
+				match child.kind {
+					.Element => {
+						if IsLocalName(child.name, "si") {
+							if out.Len() >= MAX_SHARED_STRINGS {
+								return .Err(XlsxError.New(.LimitExceeded, "shared string table exceeds internal limit"))
+							}
+							let sb = StringBuilder.New()
+							CollectSharedText(doc, c, sb)
+							out.Push(sb.Build())
+						}
+					}
+					_ => {}
+				}
+				c = next
+			}
+			.None => {
+				c = xml.NO_NODE
+			}
+		}
+		guard += 1
+	}
+	.Ok(out)
+}
+
+fun ParseWorkbookXml(doc: xml.XmlDoc) -> List[SheetRef] ! XlsxError {
+	let rootIdx = try RequireRoot(doc, "workbook", "xl/workbook.xml")
+	let sheetsIdx = match FindChildElement(doc, rootIdx, "sheets") {
+		.Some(v) => v
+		.None => return .Err(XlsxError.New(.InvalidFormat, "workbook.xml has no <sheets> element"))
+	}
+	let sheetsNode = match doc.NodeAt(sheetsIdx) {
+		.Some(n) => n
+		.None => return .Err(XlsxError.New(.InvalidFormat, "sheets node out of range"))
+	}
+	let out: List[SheetRef] = []
+	var c = sheetsNode.firstChild
+	var guard: I64 = 0
+	let limit = doc.nodes.Len() + 1
+	for c != xml.NO_NODE && guard < limit {
+		match doc.NodeAt(c) {
+			.Some(child) => {
+				let next = child.nextSibling
+				match child.kind {
+					.Element => {
+						if IsLocalName(child.name, "sheet") {
+							let name = match doc.GetAttribute(c, "name") {
+								.Some(v) => v
+								.None => ""
+							}
+							if name.Len() == 0 {
+								return .Err(XlsxError.New(.InvalidFormat, "workbook sheet has empty name"))
+							}
+							var relId = ""
+							match GetAttrLocal(doc, c, "id") {
+								.Some(v) => {
+									relId = v
+								}
+								.None => {}
+							}
+							out.Push(SheetRef{ name: name; relId: relId })
+						}
+					}
+					_ => {}
+				}
+				c = next
+			}
+			.None => {
+				c = xml.NO_NODE
+			}
+		}
+		guard += 1
+	}
+	if out.Len() == 0 {
+		return .Err(XlsxError.New(.InvalidFormat, "workbook.xml declares no sheets"))
+	}
+	.Ok(out)
+}
+
+fun ParseRelsXml(doc: xml.XmlDoc) -> RelSet ! XlsxError {
+	let rootIdx = try RequireRoot(doc, "Relationships", "workbook.xml.rels")
+	let root = match doc.NodeAt(rootIdx) {
+		.Some(n) => n
+		.None => return .Err(XlsxError.New(.InvalidFormat, "Relationships root out of range"))
+	}
+	let byId: Map[String, String] = [:]
+	var hasShared = false
+	var sharedTarget = ""
+	var count: I64 = 0
+	var c = root.firstChild
+	var guard: I64 = 0
+	let limit = doc.nodes.Len() + 1
+	for c != xml.NO_NODE && guard < limit {
+		match doc.NodeAt(c) {
+			.Some(child) => {
+				let next = child.nextSibling
+				match child.kind {
+					.Element => {
+						if IsLocalName(child.name, "Relationship") {
+							count += 1
+							if count > MAX_RELATIONSHIPS {
+								return .Err(XlsxError.New(.LimitExceeded, "relationship count exceeds internal limit"))
+							}
+							let id = match doc.GetAttribute(c, "Id") {
+								.Some(v) => v
+								.None => ""
+							}
+							let target = match doc.GetAttribute(c, "Target") {
+								.Some(v) => v
+								.None => ""
+							}
+							let relType = match doc.GetAttribute(c, "Type") {
+								.Some(v) => v
+								.None => ""
+							}
+							let mode = match doc.GetAttribute(c, "TargetMode") {
+								.Some(v) => v
+								.None => ""
+							}
+							if id.Len() > 0 && target.Len() > 0 && mode != "External" {
+								byId.Set(id, target)
+								if relType.EndsWith("/sharedStrings") {
+									hasShared = true
+									sharedTarget = target
+								}
+							}
+						}
+					}
+					_ => {}
+				}
+				c = next
+			}
+			.None => {
+				c = xml.NO_NODE
+			}
+		}
+		guard += 1
+	}
+	.Ok(RelSet{ byId: byId; hasShared: hasShared; sharedTarget: sharedTarget })
+}
+
+fun ResolveTarget(baseDir: String, target: String) -> String ! XlsxError {
+	if target.Len() == 0 {
+		return .Err(XlsxError.New(.InvalidFormat, "empty relationship target"))
+	}
+	let tb = target.Bytes()
+	var k: I64 = 0
+	for k < tb.Len() {
+		let b = tb[k]
+		if b == 0 || b == b'\\' {
+			return .Err(XlsxError.New(.UnsafePath, "forbidden relationship target: " + target))
+		}
+		k += 1
+	}
+	let absolute = tb[0] == b'/'
+	var rel = target
+	if absolute {
+		rel = String.FromBytes(tb[1..tb.Len()])
+	}
+	if rel.Len() == 0 {
+		return .Err(XlsxError.New(.UnsafePath, "forbidden relationship target: " + target))
+	}
+	var combined = rel
+	if !absolute && baseDir.Len() > 0 {
+		combined = baseDir + "/" + rel
+	}
+	ValidateZipEntryName(combined)
+}
+
+fun ParseSheetXml(doc: xml.XmlDoc, name: String, limits: XlsxLimits, cellCounter: List[I64], shared: List[String]) -> Sheet ! XlsxError {
+	let rootIdx = try RequireRoot(doc, "worksheet", "worksheet")
+	var out = Sheet.New(name)
+	let sheetDataIdx = match FindChildElement(doc, rootIdx, "sheetData") {
+		.Some(v) => v
+		.None => return .Ok(out)
+	}
+	let sheetData = match doc.NodeAt(sheetDataIdx) {
+		.Some(n) => n
+		.None => return .Ok(out)
+	}
+	let nodeLimit = doc.nodes.Len() + 1
+	var fallbackRow: I64 = 0
+	var rchild = sheetData.firstChild
+	var rguard: I64 = 0
+	for rchild != xml.NO_NODE && rguard < nodeLimit {
+		match doc.NodeAt(rchild) {
+			.Some(rnode) => {
+				let nextRow = rnode.nextSibling
+				match rnode.kind {
+					.Element => {
+						if IsLocalName(rnode.name, "row") {
+							fallbackRow += 1
+							var rowNum = fallbackRow
+							match doc.GetAttribute(rchild, "r") {
+								.Some(rawRow) => {
+									let parsed = match ParseUnsignedStrict(rawRow) {
+										.Some(v) => v
+										.None => return .Err(XlsxError.New(.InvalidCellRef, "invalid row index: " + rawRow))
+									}
+									if parsed < 1 || parsed > MAX_ROW {
+										return .Err(XlsxError.New(.InvalidCellRef, "row index out of range: " + rawRow))
+									}
+									rowNum = parsed
+									fallbackRow = parsed
+								}
+								.None => {}
+							}
+							var cchild = rnode.firstChild
+							var cguard: I64 = 0
+							var nextCol: I64 = 0
+							for cchild != xml.NO_NODE && cguard < nodeLimit {
+								match doc.NodeAt(cchild) {
+									.Some(cnode) => {
+										let nextCell = cnode.nextSibling
+										match cnode.kind {
+											.Element => {
+												if IsLocalName(cnode.name, "c") {
+													nextCol += 1
+													var cellRow = rowNum
+													var cellCol = nextCol
+													var hasRef = false
+													match doc.GetAttribute(cchild, "r") {
+														.Some(rawRef) => {
+															let ref = try ParseCellRef(rawRef)
+															cellRow = ref.row
+															cellCol = ref.col
+															hasRef = true
+														}
+														.None => {}
+													}
+													if !hasRef {
+														if cellCol < 1 || cellCol > MAX_COL {
+															return .Err(XlsxError.New(.InvalidCellRef, "cell column out of range: " + cellCol.ToString()))
+														}
+													}
+													nextCol = cellCol
+													cellCounter[0] += 1
+													if cellCounter[0] > limits.maxCells {
+														return .Err(XlsxError.New(.LimitExceeded, "cell count exceeds limit " + limits.maxCells.ToString()))
+													}
+													let val = try ParseCellValue(doc, cchild, shared)
+													match val {
+														.Empty => {}
+														_ => {
+															try out.Set(cellRow, cellCol, val)
+														}
+													}
+												}
+											}
+											_ => {}
+										}
+										cchild = nextCell
+									}
+									.None => {
+										cchild = xml.NO_NODE
+									}
+								}
+								cguard += 1
+							}
+						}
+					}
+					_ => {}
+				}
+				rchild = nextRow
+			}
+			.None => {
+				rchild = xml.NO_NODE
+			}
+		}
+		rguard += 1
+	}
+	.Ok(out)
+}
+
+/// Reads `.xlsx` bytes into a `Workbook` using default `XlsxLimits`.

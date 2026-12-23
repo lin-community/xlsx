@@ -1,0 +1,341 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+fun ExpectXlsxOk[T](t: ^testing.Test, r: T ! XlsxError, label: String) -> T {
+	match r {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(label + ": expected Ok but got " + e.ToString())
+			panic "ExpectXlsxOk failed"
+		}
+	}
+}
+
+fun ExpectXlsxErrKind[T](t: ^testing.Test, r: T ! XlsxError, kind: XlsxErrorKind, label: String) {
+	match r {
+		.Ok(_) => t.Fail(label + ": expected " + kind.ToString() + " but got Ok")
+		.Err(e) => {
+			t.Equal(e.kind.ToString(), kind.ToString(), label + " (" + e.ToString() + ")")
+			t.Assert(e.ToString().StartsWith("xlsx: "), label + ": error ToString must start with 'xlsx: '")
+		}
+	}
+}
+
+fun CellDesc(v: CellValue) -> String {
+	match v {
+		.Empty => "E"
+		.Str(s) => "S:" + s
+		.Num(n) => "N:" + n.ToString()
+		.Bool(b) => "B:" + b.ToString()
+		.Formula(f) => "F:" + f
+	}
+}
+
+fun SheetRowKey(row: I64, col: I64) -> String {
+	row.ToString() + ":" + col.ToString()
+}
+
+fun AssertSheetEqual(t: ^testing.Test, a: Sheet, b: Sheet, label: String) {
+	t.Equal(a.name, b.name, label + ": sheet name")
+	t.Equal(a.CellCount(), b.CellCount(), label + ": cell count")
+	let rowKeys = a.rows.Keys()
+	var ri: I64 = 0
+	for ri < rowKeys.Len() {
+		let row = rowKeys[ri]
+		let cols = t.AssertSome(a.rows.Get(row))
+		let colKeys = cols.Keys()
+		var ci: I64 = 0
+		for ci < colKeys.Len() {
+			let col = colKeys[ci]
+			let av = a.Get(row, col)
+			let bv = b.Get(row, col)
+			if CellDesc(av) != CellDesc(bv) {
+				t.Fail(label + ": cell mismatch at " + row.ToString() + "," + col.ToString() + ": " + CellDesc(av) + " vs " + CellDesc(bv))
+			}
+			ci += 1
+		}
+		ri += 1
+	}
+}
+
+fun AssertWorkbookEqual(t: ^testing.Test, a: Workbook, b: Workbook, label: String) {
+	t.Equal(a.sheets.Len(), b.sheets.Len(), label + ": sheet count")
+	var i: I64 = 0
+	for i < a.sheets.Len() {
+		AssertSheetEqual(t, a.sheets[i], b.sheets[i], label + " sheet " + i.ToString())
+		i += 1
+	}
+}
+
+fun BytesEqualBytes(a: List[U8], b: List[U8]) -> Bool {
+	if a.Len() != b.Len() { return false }
+	var i: I64 = 0
+	for i < a.Len() {
+		if a[i] != b[i] { return false }
+		i += 1
+	}
+	true
+}
+
+fun ZeroBytes(count: I64) -> List[U8] {
+	let out = List[U8].WithCapacity(count)
+	var i: I64 = 0
+	for i < count {
+		out.Push(0 as U8)
+		i += 1
+	}
+	out
+}
+
+fun CountOccurrences(haystack: String, needle: String) -> I64 {
+	if needle.Len() == 0 { return 0 }
+	var count: I64 = 0
+	var pos: I64 = 0
+	let n = haystack.Len()
+	let m = needle.Len()
+	for pos <= n - m {
+		let hb = haystack.Bytes()
+		let nb = needle.Bytes()
+		var ok = true
+		var j: I64 = 0
+		for j < m {
+			if hb[pos + j] != nb[j] {
+				ok = false
+				j = m
+			} else {
+				j += 1
+			}
+		}
+		if ok {
+			count += 1
+			pos += m
+		} else {
+			pos += 1
+		}
+	}
+	count
+}
+
+fun GetZipEntry(data: List[U8], name: String) -> List[U8] ! XlsxError {
+	let archive = try ZipArchive.Open(data)
+	let entry = match archive.Find(name) {
+		.Some(e) => e
+		.None => return .Err(XlsxError.New(.MissingEntry, "missing zip entry: " + name))
+	}
+	archive.ReadEntryWithLimit(entry, entry.uncompressedSize as I64)
+}
+
+// Rebuilds a ZIP archive from `source` entries, optionally skipping one name and appending one extra entry.
+fun RebuildZip(source: List[U8], skipName: String, extraName: String, extraData: List[U8], useDeflate: Bool) -> List[U8] ! XlsxError {
+	let src = try ZipArchive.Open(source)
+	var w = ZipWriter.New()
+	let entries = src.Entries()
+	var i: I64 = 0
+	for i < entries.Len() {
+		let e = entries[i]
+		if e.name != skipName {
+			let bytes = try src.ReadEntryWithLimit(e, e.uncompressedSize as I64)
+			let method = if useDeflate { ZIP_METHOD_DEFLATE } else { ZIP_METHOD_STORE }
+			try w.AddBytes(e.name, bytes, method)
+		}
+		i += 1
+	}
+	if extraName.Len() > 0 {
+		try w.AddBytes(extraName, extraData, ZIP_METHOD_DEFLATE)
+	}
+	w.Finish()
+}
+
+// Minimal valid single-entry raw ZIP with customizable flags, externalAttr, and declared size (for adversarial tests).
+fun BuildRawSingleEntryZipWithMeta(name: String, payload: List[U8], declaredSize: U32, flags: U16, externalAttr: U32, method: U16, crc: U32) -> List[U8] {
+	let out: List[U8] = []
+	let compSize = payload.Len() as U32
+	let nameBytes = ZipStringToBytes(name)
+
+	// Local file header.
+	out.Push(0x50 as U8)
+	out.Push(0x4B as U8)
+	out.Push(0x03 as U8)
+	out.Push(0x04 as U8)
+	PushU16LE(out, 20 as U16)
+	PushU16LE(out, flags)
+	PushU16LE(out, method)
+	PushU16LE(out, 0 as U16)
+	PushU16LE(out, 0 as U16)
+	PushU32LE(out, crc)
+	PushU32LE(out, compSize)
+	PushU32LE(out, declaredSize)
+	PushU16LE(out, nameBytes.Len() as U16)
+	PushU16LE(out, 0 as U16)
+	out.AppendSlice(nameBytes.AsSlice())
+	out.AppendSlice(payload.AsSlice())
+
+	let cdOff = out.Len() as U32
+	out.Push(0x50 as U8)
+	out.Push(0x4B as U8)
+	out.Push(0x01 as U8)
+	out.Push(0x02 as U8)
+	PushU16LE(out, 20 as U16)
+	PushU16LE(out, 20 as U16)
+	PushU16LE(out, flags)
+	PushU16LE(out, method)
+	PushU16LE(out, 0 as U16)
+	PushU16LE(out, 0 as U16)
+	PushU32LE(out, crc)
+	PushU32LE(out, compSize)
+	PushU32LE(out, declaredSize)
+	PushU16LE(out, nameBytes.Len() as U16)
+	PushU16LE(out, 0 as U16)
+	PushU16LE(out, 0 as U16)
+	PushU16LE(out, 0 as U16)
+	PushU16LE(out, 0 as U16)
+	PushU32LE(out, externalAttr)
+	PushU32LE(out, 0 as U32)
+	out.AppendSlice(nameBytes.AsSlice())
+	let cdSize = out.Len() as U32 - cdOff
+
+	// EOCD.
+	out.Push(0x50 as U8)
+	out.Push(0x4B as U8)
+	out.Push(0x05 as U8)
+	out.Push(0x06 as U8)
+	PushU16LE(out, 0 as U16)
+	PushU16LE(out, 0 as U16)
+	PushU16LE(out, 1 as U16)
+	PushU16LE(out, 1 as U16)
+	PushU32LE(out, cdSize)
+	PushU32LE(out, cdOff)
+	PushU16LE(out, 0 as U16)
+	out
+}
+
+// Minimal valid single-entry raw ZIP with an arbitrary declared uncompressed size (for limit tests).
+fun BuildRawSingleEntryZip(name: String, payload: List[U8], declaredSize: U32) -> List[U8] {
+	BuildRawSingleEntryZipWithMeta(name, payload, declaredSize, 0 as U16, 0 as U32, ZIP_METHOD_STORE, 0 as U32)
+}
+
+fun PushU16LE(out: List[U8], v: U16) {
+	out.Push((v & 0xFF as U16) as U8)
+	out.Push((v >> 8 & 0xFF as U16) as U8)
+}
+
+fun PushU32LE(out: List[U8], v: U32) {
+	out.Push((v & 0xFF as U32) as U8)
+	out.Push((v >> 8 & 0xFF as U32) as U8)
+	out.Push((v >> 16 & 0xFF as U32) as U8)
+	out.Push((v >> 24 & 0xFF as U32) as U8)
+}
+
+fun MinimalContentTypes() -> String {
+	"<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/><Override PartName=\"/xl/sharedStrings.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml\"/><Override PartName=\"/xl/worksheets/sheet1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/></Types>"
+}
+
+fun MinimalRootRels() -> String {
+	"<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>"
+}
+
+fun MinimalWorkbookXml(sheetName: String) -> String {
+	"<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets><sheet name=\"" + sheetName + "\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>"
+}
+
+fun MinimalWorkbookRels() -> String {
+	"<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/><Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings\" Target=\"sharedStrings.xml\"/></Relationships>"
+}
+
+fun BuildMinimalXlsx(sharedXml: String, sheetXml: String) -> List[U8] ! XlsxError {
+	var w = ZipWriter.New()
+	try w.AddText("[Content_Types].xml", MinimalContentTypes(), ZIP_METHOD_DEFLATE)
+	try w.AddText("_rels/.rels", MinimalRootRels(), ZIP_METHOD_DEFLATE)
+	try w.AddText("xl/workbook.xml", MinimalWorkbookXml("Sheet1"), ZIP_METHOD_DEFLATE)
+	try w.AddText("xl/_rels/workbook.xml.rels", MinimalWorkbookRels(), ZIP_METHOD_DEFLATE)
+	try w.AddText("xl/sharedStrings.xml", sharedXml, ZIP_METHOD_DEFLATE)
+	try w.AddText("xl/worksheets/sheet1.xml", sheetXml, ZIP_METHOD_DEFLATE)
+	w.Finish()
+}
+
+fun SparseSampleXlsxText() -> String {
+	"<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData><row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t xml:space=\"preserve\">Inline &amp; Text</t></is></c><c r=\"B1\" t=\"s\"><v>0</v></c><c r=\"C1\"><f>1+2</f><v>3</v></c><c r=\"D1\" t=\"b\"><v>1</v></c><c r=\"E1\"><v>42.5</v></c><c r=\"F1\" t=\"str\"><v>formula result text</v></c></row><row r=\"2\"><c><v>7</v></c><c r=\"C2\" t=\"s\"><v>1</v></c></row></sheetData></worksheet>"
+}
+
+fun SparseSharedStringsXml() -> String {
+	"<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><sst xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" count=\"2\" uniqueCount=\"2\"><si><r><t>hel</t></r><r><t>lo</t></r><rPh sb=\"0\" eb=\"1\"><t>ignored</t></rPh></si><si><t>shared &amp; two</t></si></sst>"
+}
+
+fun MixedNum(row: I64, col: I64, variant: I64) -> F64 {
+	let raw = ((row * 37 + col * 11 + variant * 13) % 200000) as I64
+	var v = raw as F64 / 4.0
+	if (row + variant) % 3 == 0 {
+		v = -v
+	}
+	v
+}
+
+fun MixedCell(row: I64, col: I64, variant: I64) -> CellValue {
+	if col == 1 { return .Str("row-" + row.ToString() + " 中文") }
+	if col == 2 { return .Str("shared-" + ((row + variant) % 100).ToString()) }
+	if col == 3 || col == 4 || col == 6 { return .Num(MixedNum(row, col, variant)) }
+	if col == 5 { return .Bool((row + variant) % 2 == 0) }
+	if col == 7 { return .Bool((row + col + variant) % 3 == 0) }
+	if col == 8 {
+		return .Formula("SUM(A" + row.ToString() + ":B" + row.ToString() + ")")
+	}
+	if col == 9 {
+		return .Str("x & <ok> \"q\" 's' " + ((row + variant) % 20).ToString())
+	}
+	if col == 10 { return .Num(-(row as F64) / 4.0) }
+	.Str("c" + col.ToString() + "-r" + row.ToString())
+}
+
+fun BuildMixedWorkbook(rows: I64, cols: I64, variant: I64) -> Workbook ! XlsxError {
+	var wb = Workbook.New()
+	let s = try wb.AddSheet("Data")
+	var r: I64 = 1
+	for r <= rows {
+		var c: I64 = 1
+		for c <= cols {
+			try wb.SetCell(s, r, c, MixedCell(r, c, variant))
+			c += 1
+		}
+		r += 1
+	}
+	.Ok(wb)
+}
+
+fun VerifyMixedWorkbook(wb: Workbook, rows: I64, cols: I64, variant: I64) -> Bool {
+	if wb.sheets.Len() != 1 { return false }
+	let sheet = wb.sheets[0]
+	if sheet.name != "Data" { return false }
+	if sheet.CellCount() != rows * cols { return false }
+	var r: I64 = 1
+	for r <= rows {
+		var c: I64 = 1
+		for c <= cols {
+			let actual = sheet.Get(r, c)
+			let expected = MixedCell(r, c, variant)
+			let ok = match actual {
+				.Str(a) => match expected {
+					.Str(b) => a == b
+					_ => false
+				}
+				.Num(a) => match expected {
+					.Num(b) => a == b
+					_ => false
+				}
+				.Bool(a) => match expected {
+					.Bool(b) => a == b
+					_ => false
+				}
+				.Formula(a) => match expected {
+					.Formula(b) => a == b
+					_ => false
+				}
+				.Empty => false
+			}
+			if !ok { return false }
+			c += 1
+		}
+		r += 1
+	}
+	true
+}

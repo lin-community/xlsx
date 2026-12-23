@@ -1,0 +1,223 @@
+//! Layer 1 functional and standard-vector tests for the XLSX reader/writer.
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+@Test
+fun TestCoordParseFormatAndBoundaries(t: ^testing.Test) {
+	let a1 = t.AssertOk(ParseCellRef("A1"))
+	t.Equal(a1.row, 1)
+	t.Equal(a1.col, 1)
+	let z1 = t.AssertOk(ParseCellRef("Z1"))
+	t.Equal(z1.row, 1)
+	t.Equal(z1.col, 26)
+	let aa1 = t.AssertOk(ParseCellRef("AA1"))
+	t.Equal(aa1.row, 1)
+	t.Equal(aa1.col, 27)
+	let aa10 = t.AssertOk(ParseCellRef("AA10"))
+	t.Equal(aa10.row, 10)
+	t.Equal(aa10.col, 27)
+	let xfd = t.AssertOk(ParseCellRef("XFD1048576"))
+	t.Equal(xfd.row, MAX_ROW)
+	t.Equal(xfd.col, MAX_COL)
+
+	t.Equal(t.AssertOk(FormatCellRef(1, 1)), "A1")
+	t.Equal(t.AssertOk(FormatCellRef(1, 26)), "Z1")
+	t.Equal(t.AssertOk(FormatCellRef(1, 27)), "AA1")
+	t.Equal(t.AssertOk(FormatCellRef(10, 27)), "AA10")
+	t.Equal(t.AssertOk(FormatCellRef(1048576, 16384)), "XFD1048576")
+	t.Equal(t.AssertOk(FormatCellRef(1048576, 1)), "A1048576")
+	t.Equal(t.AssertOk(FormatCellRef(1, 16384)), "XFD1")
+
+	let badRefs: Slice[String] = ["", "A", "1", "A0", "A01", "a1", "$A$1", "A1B", "XFE1", "A1048577", "A 1", "A+1", "AB-1", "ZZZZ1", " A1"]
+	var i: I64 = 0
+	for i < badRefs.Len() {
+		ExpectXlsxErrKind(t, ParseCellRef(badRefs[i]), .InvalidCellRef, "bad ref '" + badRefs[i] + "'")
+		i += 1
+	}
+	ExpectXlsxErrKind(t, FormatCellRef(0, 1), .InvalidCellRef, "row 0")
+	ExpectXlsxErrKind(t, FormatCellRef(1, 0), .InvalidCellRef, "col 0")
+	ExpectXlsxErrKind(t, FormatCellRef(MAX_ROW + 1, 1), .InvalidCellRef, "row max+1")
+	ExpectXlsxErrKind(t, FormatCellRef(1, MAX_COL + 1), .InvalidCellRef, "col max+1")
+
+	// Selected exhaustive small-grid roundtrip.
+	var row: I64 = 1
+	for row <= 30 {
+		var col: I64 = 1
+		for col <= 60 {
+			let text = t.AssertOk(FormatCellRef(row, col))
+			let parsed = t.AssertOk(ParseCellRef(text))
+			if parsed.row != row || parsed.col != col {
+				t.Fail("coordinate roundtrip mismatch for " + text)
+			}
+			col += 1
+		}
+		row += 1
+	}
+}
+
+@Test
+fun TestLimitsDefaultsAndErrorFormatting(t: ^testing.Test) {
+	let lim = XlsxLimits.Default()
+	t.Equal(lim.maxEntryBytes, 33554432)
+	t.Equal(lim.maxTotalBytes, 67108864)
+	t.Equal(lim.maxCells, 1000000)
+	t.Equal(lim.maxSheets, 256)
+	t.Assert(lim.IsValid(), "default limits valid")
+	t.Assert(!XlsxLimits.New(-1, 1, 1, 1).IsValid(), "negative entry limit invalid")
+	t.Assert(!XlsxLimits.New(1, -1, 1, 1).IsValid(), "negative total limit invalid")
+	t.Assert(!XlsxLimits.New(1, 1, -1, 1).IsValid(), "negative cell limit invalid")
+	t.Assert(!XlsxLimits.New(1, 1, 1, -1).IsValid(), "negative sheet limit invalid")
+
+	let e = XlsxError.New(.LimitExceeded, "too much")
+	t.Equal(e.ToString(), "xlsx: limit exceeded: too much")
+	t.Equal(XlsxError.New(.InvalidFormat, "").ToString(), "xlsx: invalid format")
+	t.Equal(e.Kind().ToString(), "limit exceeded")
+	t.Equal(CellValue.Str("x") == CellValue.Str("x"), true, "CellValue Eq true")
+	t.Equal(CellValue.Num(1.5) == CellValue.Num(1.5), true, "CellValue Num Eq")
+	t.Equal(CellValue.Num(1.5) == CellValue.Num(2.5), false, "CellValue Num neq")
+	t.Equal(CellValue.Bool(true) == CellValue.Bool(false), false, "CellValue Bool neq")
+	t.Equal(CellValue.Formula("A") == CellValue.Formula("A"), true, "CellValue Formula Eq")
+	t.Equal(CellValue.Empty == CellValue.Str(""), false, "Empty vs Str neq")
+}
+
+fun PopulateMultiSheet(t: ^testing.Test, var wb: Workbook) {
+	let s0 = t.AssertOk(wb.AddSheet("Data & <Main>"))
+	let s1 = t.AssertOk(wb.AddSheet("中文表"))
+
+	t.AssertOk(wb.SetCell(s0, 1, 1, .Str("hello")))
+	t.AssertOk(wb.SetCell(s0, 1, 2, .Str("你好 & <tag> \"quoted\" 'single'")))
+	t.AssertOk(wb.SetCell(s0, 1, 3, .Num(-123.456)))
+	t.AssertOk(wb.SetCell(s0, 1, 4, .Bool(true)))
+	t.AssertOk(wb.SetCell(s0, 1, 5, .Formula("SUM(A2:B2) & \"<x>\"")))
+	t.AssertOk(wb.SetCell(s0, 1, 6, .Empty))
+
+	t.AssertOk(wb.SetCell(s0, 2, 1, .Str("hello")))
+	t.AssertOk(wb.SetCell(s0, 2, 2, .Num(0.0)))
+	t.AssertOk(wb.SetCell(s0, 2, 3, .Bool(false)))
+	t.AssertOk(wb.SetCell(s0, 2, 4, .Num(42.0)))
+	t.AssertOk(wb.SetCell(s0, 2, 5, .Str("  padded  ")))
+	t.AssertOk(wb.SetCell(s0, 2, 6, .Str("line\nbreak\ttab\rret")))
+	t.AssertOk(wb.SetCell(s0, 10, 27, .Str("AA10")))
+	t.AssertOk(wb.SetCell(s0, 1048576, 16384, .Formula("1+1")))
+
+	t.AssertOk(wb.SetCell(s1, 1, 1, .Str("second sheet")))
+	t.AssertOk(wb.SetCell(s1, 1, 2, .Num(3.25)))
+	t.AssertOk(wb.SetCell(s1, 2, 1, .Formula("A1&\"!\"")))
+	t.AssertOk(wb.SetCell(s1, 2, 2, .Num(-0.5)))
+
+	// Assigning Empty removes cells and prunes empty rows.
+	t.AssertOk(wb.SetCell(s1, 5, 5, .Str("temporary")))
+	t.AssertOk(wb.SetCell(s1, 5, 5, .Empty))
+	t.Equal(wb.sheets[1].Get(5, 5), CellValue.Empty)
+	t.Assert(!wb.sheets[1].Has(5, 5), "removed cell must be absent")
+}
+
+@Test
+fun TestWriteReadMultiSheetSpecialValues(t: ^testing.Test) {
+	var wb = Workbook.New()
+	PopulateMultiSheet(t, var wb)
+	let bytes = t.AssertOk(Write(wb))
+	t.Assert(bytes.Len() > 500, "xlsx bytes non-trivial")
+
+	let rb = t.AssertOk(Read(bytes))
+	AssertWorkbookEqual(t, wb, rb, "multi-sheet roundtrip")
+	t.Equal(rb.sheets.Len(), 2)
+	t.Equal(rb.sheets[0].name, "Data & <Main>")
+	t.Equal(rb.sheets[1].name, "中文表")
+	t.Equal(rb.CellCount(), wb.CellCount(), "workbook cell count")
+	let far = t.AssertOk(rb.GetCell(0, 1048576, 16384))
+	t.Equal(far == CellValue.Formula("1+1"), true, "extreme cell sparse roundtrip")
+	t.Equal(rb.sheets[0].Get(1, 1), CellValue.Str("hello"))
+	t.Equal(rb.sheets[0].Get(10, 27), CellValue.Str("AA10"))
+	t.Equal(rb.sheets[1].Get(2, 1) == CellValue.Formula("A1&\"!\""), true, "second sheet formula")
+	t.Equal(rb.sheets[0].Get(1, 6), CellValue.Empty, "empty cell stays empty")
+	t.Equal(rb.sheets[0].Get(2, 6) == CellValue.Str("line\nbreak\ttab\rret"), true, "CR/LF/tab preserved")
+
+	// Shared string table must deduplicate "hello" (used twice) and store strings via t="s".
+	let sharedXml = String.FromBytes(t.AssertOk(GetZipEntry(bytes, "xl/sharedStrings.xml")).AsSlice())
+	t.Equal(CountOccurrences(sharedXml, ">hello<"), 1, "duplicate 'hello' stored once in sharedStrings")
+	t.Assert(sharedXml.Contains("count=\"7\" uniqueCount=\"6\""), "sharedStrings count/uniqueCount")
+	t.Assert(sharedXml.Contains("xml:space=\"preserve\""), "leading/trailing whitespace marked preserve")
+	let sheetXml = String.FromBytes(t.AssertOk(GetZipEntry(bytes, "xl/worksheets/sheet1.xml")).AsSlice())
+	t.Assert(sheetXml.Contains("t=\"s\""), "string cells reference sharedStrings")
+	t.Assert(sheetXml.Contains("t=\"b\""), "boolean cells use t=b")
+	t.Assert(sheetXml.Contains("<f>"), "formula cells keep <f>")
+	t.Assert(!sheetXml.Contains("inlineStr"), "writer uses sharedStrings, not inlineStr")
+}
+
+@Test
+fun TestSparseExtremeCoordinateOnly(t: ^testing.Test) {
+	var wb = Workbook.New()
+	let s = t.AssertOk(wb.AddSheet("Sparse"))
+	t.AssertOk(wb.SetCell(s, 1048576, 16384, .Str("far corner")))
+	t.AssertOk(wb.SetCell(s, 1, 1, .Num(1.0)))
+	t.Equal(wb.CellCount(), 2, "only two sparse cells")
+	let bytes = t.AssertOk(Write(wb))
+	let rb = t.AssertOk(Read(bytes))
+	t.Equal(rb.CellCount(), 2, "sparse cells survive")
+	t.Equal(rb.sheets[0].RowCount(), 2, "only two row buckets")
+	t.Equal(rb.sheets[0].Get(1048576, 16384), .Str("far corner"))
+	t.Equal(rb.sheets[0].Get(1, 1), CellValue.Num(1.0))
+	t.Equal(rb.sheets[0].Get(500000, 8000), CellValue.Empty)
+}
+
+@Test
+fun TestEmptyWorkbookAndEmptySheet(t: ^testing.Test) {
+	var wb = Workbook.New()
+	let s = t.AssertOk(wb.AddSheet("Empty"))
+	t.Equal(s, 0)
+	let bytes = t.AssertOk(Write(wb))
+	let rb = t.AssertOk(Read(bytes))
+	t.Equal(rb.sheets.Len(), 1)
+	t.Equal(rb.sheets[0].name, "Empty")
+	t.Equal(rb.sheets[0].CellCount(), 0)
+	t.Equal(rb.CellCount(), 0)
+
+	var bad = Workbook.New()
+	ExpectXlsxErrKind(t, Write(bad), .InvalidFormat, "empty workbook write")
+	ExpectXlsxErrKind(t, bad.AddSheet(""), .InvalidFormat, "empty sheet name")
+	ExpectXlsxErrKind(t, wb.SetCell(4, 1, 1, .Str("x")), .InvalidFormat, "bad sheet index")
+	ExpectXlsxErrKind(t, wb.GetCell(-1, 1, 1), .InvalidFormat, "negative sheet index")
+	var emptySheet = wb.sheets[0]
+	ExpectXlsxErrKind(t, emptySheet.Set(0, 1, .Str("x")), .InvalidCellRef, "row 0 set")
+	ExpectXlsxErrKind(t, emptySheet.Set(1, MAX_COL + 1, .Str("x")), .InvalidCellRef, "col over max set")
+	let idx = t.AssertSome(wb.SheetIndex("Empty"))
+	t.Equal(idx, 0)
+	t.Assert(wb.SheetIndex("Missing") == .None, "missing sheet index None")
+}
+
+@Test
+fun TestInlineStrSharedRichAndFormulaReading(t: ^testing.Test) {
+	let bytes = t.AssertOk(BuildMinimalXlsx(SparseSharedStringsXml(), SparseSampleXlsxText()))
+	let wb = t.AssertOk(Read(bytes))
+	t.Equal(wb.sheets.Len(), 1)
+	let sheet = wb.sheets[0]
+	t.Equal(sheet.name, "Sheet1")
+	t.Equal(sheet.Get(1, 1) == CellValue.Str("Inline & Text"), true, "inlineStr read")
+	t.Equal(sheet.Get(1, 2) == CellValue.Str("hello"), true, "rich shared string ignores rPh")
+	t.Equal(sheet.Get(1, 3) == CellValue.Formula("1+2"), true, "formula text read")
+	t.Equal(sheet.Get(1, 4) == CellValue.Bool(true), true, "boolean true read")
+	t.Equal(sheet.Get(1, 5) == CellValue.Num(42.5), true, "numeric read")
+	t.Equal(sheet.Get(1, 6) == CellValue.Str("formula result text"), true, "t=str read")
+	t.Equal(sheet.Get(2, 1) == CellValue.Num(7.0), true, "cell without r falls back to row/col")
+	t.Equal(sheet.Get(2, 3) == CellValue.Str("shared & two"), true, "second shared string")
+	t.Equal(sheet.CellCount(), 8, "eight non-empty cells")
+}
+
+@Test
+fun TestCellValueEqualityAndSheetMutation(t: ^testing.Test) {
+	let sheet = Sheet.New("S")
+	t.Equal(sheet.name, "S")
+	var s = sheet
+	t.AssertOk(s.Set(2, 2, .Str("a")))
+	t.Equal(s.Get(2, 2), CellValue.Str("a"))
+	t.Equal(s.Has(2, 2), true)
+	t.Equal(s.CellCount(), 1)
+	t.Equal(s.RowCount(), 1)
+	t.AssertOk(s.Set(2, 2, .Empty))
+	t.Equal(s.CellCount(), 0)
+	t.Equal(s.RowCount(), 0)
+	t.Equal(s.Get(0, 0), CellValue.Empty)
+}

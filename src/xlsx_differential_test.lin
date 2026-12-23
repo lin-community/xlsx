@@ -1,0 +1,167 @@
+//! Differential checks: coordinate helpers against a naive reference and sparse workbook roundtrips.
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.strings
+import std.testing
+
+struct DiffRng {
+	state: U64
+}
+
+def DiffRng {
+	fun New(seed: U64) -> DiffRng {
+		DiffRng{ state: seed ^ 0x9E3779B97F4A7C15 as U64 }
+	}
+
+	fun Next(var self) -> U64 {
+		var x = self.state
+		if x == 0u64 {
+			x = 0x9E3779B97F4A7C15u64
+		}
+		x = x ^ x << 13u64
+		x = x ^ x >> 7u64
+		x = x ^ x << 17u64
+		self.state = x
+		x
+	}
+}
+
+fun NaiveColumnLabel(col: I64) -> String {
+	var n = col
+	var out = ""
+	for n > 0 {
+		let rem = (n - 1) % 26
+		let ch = match Char.FromCode((b'A' as I64 + rem) as U32) {
+			.Some(c) => c
+			.None => '?'
+		}
+		out = ch.ToString() + out
+		n = (n - 1) / 26
+	}
+	out
+}
+
+fun NaiveFormatCellRef(row: I64, col: I64) -> String {
+	NaiveColumnLabel(col) + row.ToString()
+}
+
+@Test
+fun TestDifferentialCellRefFormatAndParse(t: ^testing.Test) {
+	var rng = DiffRng.New(0xC0FFEE as U64)
+	var i: I64 = 0
+	for i < 600 {
+		let row = 1 + (rng.Next() % MAX_ROW as U64) as I64
+		let col = 1 + (rng.Next() % MAX_COL as U64) as I64
+		let ref = t.AssertOk(FormatCellRef(row, col))
+		let expected = NaiveFormatCellRef(row, col)
+		if ref != expected {
+			t.Fail("FormatCellRef mismatch at (" + row.ToString() + "," + col.ToString() + "): " + ref + " vs " + expected)
+		}
+		let parsed = t.AssertOk(ParseCellRef(ref))
+		if parsed.row != row || parsed.col != col {
+			t.Fail("ParseCellRef mismatch for " + ref)
+		}
+		let parsedNaive = t.AssertOk(ParseCellRef(expected))
+		if parsedNaive.row != row || parsedNaive.col != col {
+			t.Fail("ParseCellRef naive mismatch for " + expected)
+		}
+		i += 1
+	}
+	// Boundary corners against the same naive reference.
+	let rows: Slice[I64] = [1, 2, 26, 27, 702, 703, 1048575, 1048576]
+	let cols: Slice[I64] = [1, 2, 26, 27, 52, 53, 702, 703, 16383, 16384]
+	var ri: I64 = 0
+	for ri < rows.Len() {
+		var ci: I64 = 0
+		for ci < cols.Len() {
+			let ref = t.AssertOk(FormatCellRef(rows[ri], cols[ci]))
+			t.Equal(ref, NaiveFormatCellRef(rows[ri], cols[ci]), "boundary format")
+			let p = t.AssertOk(ParseCellRef(ref))
+			t.Equal(p.row, rows[ri], "boundary row")
+			t.Equal(p.col, cols[ci], "boundary col")
+			ci += 1
+		}
+		ri += 1
+	}
+}
+
+fun DiffValue(seed: U64, row: I64, col: I64) -> CellValue {
+	let kind = seed % 5
+	if kind == 0 { return .Str("s-" + (seed % 37).ToString() + " & <\"'>") }
+	if kind == 1 {
+		let raw = (seed % 20000) as I64
+		return .Num(raw as F64 / 4.0 - 2500.0)
+	}
+	if kind == 2 { return .Bool(seed % 2 == 0) }
+	if kind == 3 {
+		return .Formula("SUM(A" + row.ToString() + ":B" + col.ToString() + ")+" + (seed % 100).ToString())
+	}
+	.Empty
+}
+
+@Test
+fun TestDifferentialRandomSparseWorkbooks(t: ^testing.Test) {
+	var rng = DiffRng.New(0x5EED1234 as U64)
+	var iter: I64 = 0
+	for iter < 60 {
+		var wb = Workbook.New()
+		let sheetIndex = t.AssertOk(wb.AddSheet("D" + iter.ToString()))
+		var cells: I64 = 0
+		var k: I64 = 0
+		for k < 25 {
+			let row = 1 + (rng.Next() % 5000) as I64
+			let col = 1 + (rng.Next() % 200) as I64
+			let value = DiffValue(rng.Next(), row, col)
+			match value {
+				.Empty => {}
+				_ => {
+					t.AssertOk(wb.SetCell(sheetIndex, row, col, value))
+					cells += 1
+				}
+			}
+			k += 1
+		}
+		let bytes = t.AssertOk(Write(wb))
+		let rb = t.AssertOk(Read(bytes))
+		t.Equal(rb.sheets.Len(), 1, "one sheet")
+		t.Equal(rb.CellCount(), wb.CellCount(), "stored cell count")
+		t.Assert(VerifyRandomMatches(wb, rb), "random sparse workbook cells match at iter " + iter.ToString())
+		t.Assert(cells >= 0, "cells counter live")
+		iter += 1
+	}
+}
+
+fun VerifyRandomMatches(a: Workbook, b: Workbook) -> Bool {
+	if a.sheets.Len() != b.sheets.Len() { return false }
+	var si: I64 = 0
+	for si < a.sheets.Len() {
+		let sa = a.sheets[si]
+		let sb = b.sheets[si]
+		if sa.name != sb.name { return false }
+		if sa.CellCount() != sb.CellCount() { return false }
+		let rows = sa.rows.Keys()
+		var ri: I64 = 0
+		for ri < rows.Len() {
+			let row = rows[ri]
+			let cols = match sa.rows.Get(row) {
+				.Some(v) => v
+				.None => {
+					return false
+				}
+			}
+			let colKeys = cols.Keys()
+			var ci: I64 = 0
+			for ci < colKeys.Len() {
+				let col = colKeys[ci]
+				let av = sa.Get(row, col)
+				let bv = sb.Get(row, col)
+				if av != bv { return false }
+				ci += 1
+			}
+			ri += 1
+		}
+		si += 1
+	}
+	true
+}

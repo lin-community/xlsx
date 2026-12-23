@@ -1,0 +1,78 @@
+//! Layer 3 concurrency test kept first in test order to avoid cross-test heap-churn false positives.
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+// WORKAROUND(lin): see LIN_ISSUES.md #ISSUE-054 / #ISSUE-061 (keep per-worker heap churn
+// bounded under 0.20.2's race detector so GC address recycling does not report stale shadows).
+fun StressWorkerRead(bytes: List[U8], workerId: I64, iterations: I64) -> Bool {
+	var ok = true
+	var iter: I64 = 0
+	for iter < iterations {
+		match Read(bytes) {
+			.Ok(wb) => {
+				if wb.sheets.Len() != 1 {
+					ok = false
+				}
+				let sheet = wb.sheets[0]
+				if sheet.name != "Data" {
+					ok = false
+				}
+				if sheet.CellCount() != 40 {
+					ok = false
+				}
+				// Touch sparse extremes and representative mixed cells from every type.
+				if sheet.Get(1, 1) != CellValue.Str("row-1 中文") {
+					ok = false
+				}
+				if sheet.Get(4, 10) != CellValue.Num(-(4 as F64) / 4.0) {
+					ok = false
+				}
+				if sheet.Get(3, 8) != CellValue.Formula("SUM(A3:B3)") {
+					ok = false
+				}
+				if sheet.Get(2, 5) != CellValue.Bool(true) {
+					ok = false
+				}
+				if sheet.Get(3000, 300) != CellValue.Empty {
+					ok = false
+				}
+				if (workerId + iter) % 2 == 0 {
+					if sheet.Get(4, 2) != CellValue.Str("shared-4") {
+						ok = false
+					}
+				}
+			}
+			.Err(_) => {
+				ok = false
+			}
+		}
+		iter += 1
+	}
+	ok
+}
+
+@Test
+fun TestStressConcurrentReadsSameBytes(t: ^testing.Test) {
+	let wb = ExpectXlsxOk(t, BuildMixedWorkbook(4, 10, 0), "build concurrent sample workbook")
+	let bytes = ExpectXlsxOk(t, Write(wb), "write concurrent sample workbook")
+	t.Equal(bytes.Len() > 400, true, "sample archive non-trivial")
+
+	var tasks: List[Task[Bool]] = []
+	var w: I64 = 0
+	for w < 4 {
+		tasks.Push(spawn StressWorkerRead(bytes, w, 4))
+		w += 1
+	}
+	var joined: I64 = 0
+	var allOk = true
+	for joined < tasks.Len() {
+		let ok = tasks[joined].Join()
+		if !ok {
+			allOk = false
+		}
+		joined += 1
+	}
+	t.Assert(allOk, "all 4 coroutines read the shared xlsx bytes correctly")
+}

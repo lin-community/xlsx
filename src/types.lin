@@ -1,0 +1,266 @@
+//! Shared XLSX data structures: resource limits, sparse cell values, rows, sheets, and workbooks.
+
+/// Excel worksheet maximum row index (1-based).
+pub const MAX_ROW: I64 = 1048576
+/// Excel worksheet maximum column index (1-based, column `XFD`).
+pub const MAX_COL: I64 = 16384
+
+/// Resource limits enforced before and during XLSX reading and writing.
+pub struct XlsxLimits {
+	pub maxEntryBytes: I64 = 33554432
+	pub maxTotalBytes: I64 = 67108864
+	pub maxCells: I64 = 1000000
+	pub maxSheets: I64 = 256
+}
+
+def XlsxLimits {
+	/// Returns the default limits: 32 MiB per entry, 64 MiB total, 1M cells, 256 sheets.
+	pub fun Default() -> XlsxLimits {
+		XlsxLimits{
+			maxEntryBytes: 33554432
+			maxTotalBytes: 67108864
+			maxCells: 1000000
+			maxSheets: 256
+		}
+	}
+
+	/// Creates custom limits. All values must be non-negative.
+	pub fun New(maxEntryBytes: I64, maxTotalBytes: I64, maxCells: I64, maxSheets: I64) -> XlsxLimits {
+		XlsxLimits{
+			maxEntryBytes: maxEntryBytes
+			maxTotalBytes: maxTotalBytes
+			maxCells: maxCells
+			maxSheets: maxSheets
+		}
+	}
+
+	/// Returns `true` when every limit is non-negative.
+	pub fun IsValid(self) -> Bool {
+		self.maxEntryBytes >= 0 && self.maxTotalBytes >= 0 && self.maxCells >= 0 && self.maxSheets >= 0
+	}
+}
+
+/// Value stored in a worksheet cell. `Empty` cells are kept out of sparse storage.
+pub enum CellValue {
+	Empty
+	Str(String)
+	Num(F64)
+	Bool(Bool)
+	Formula(String)
+}
+
+def CellValue: ToString {
+	/// Formats a cell value for display: strings verbatim, formulas prefixed with `=`.
+	pub fun ToString(self) -> String {
+		match self {
+			.Empty => ""
+			.Str(s) => s
+			.Num(n) => n.ToString()
+			.Bool(b) => b.ToString()
+			.Formula(f) => "=" + f
+		}
+	}
+}
+
+def CellValue: Eq {
+	/// Compares two cell values structurally; numeric values compare by IEEE-754 `==`.
+	pub fun Eq(self, other: CellValue) -> Bool {
+		match self {
+			.Empty => match other {
+				.Empty => true
+				_ => false
+			}
+			.Str(a) => match other {
+				.Str(b) => a == b
+				_ => false
+			}
+			.Num(a) => match other {
+				.Num(b) => a == b
+				_ => false
+			}
+			.Bool(a) => match other {
+				.Bool(b) => a == b
+				_ => false
+			}
+			.Formula(a) => match other {
+				.Formula(b) => a == b
+				_ => false
+			}
+		}
+	}
+}
+
+/// 1-based Excel cell reference `(row, col)`; `A1` is `(1, 1)`, `XFD1048576` is `(1048576, 16384)`.
+pub struct CellRef {
+	pub row: I64
+	pub col: I64
+}
+
+def CellRef {
+	/// Creates a 1-based cell reference value.
+	pub fun New(row: I64, col: I64) -> CellRef {
+		CellRef{ row: row; col: col }
+	}
+}
+
+def CellRef: Eq {
+	/// Compares two cell references by row and column.
+	pub fun Eq(self, other: CellRef) -> Bool {
+		self.row == other.row && self.col == other.col
+	}
+}
+
+/// Sparse worksheet: `rows[row][col] -> CellValue` with 1-based coordinates.
+pub struct Sheet {
+	pub name: String
+	pub rows: Map[I64, Map[I64, CellValue]]
+}
+
+def Sheet {
+	/// Creates an empty worksheet with `name`.
+	pub fun New(name: String) -> Sheet {
+		Sheet{ name: name; rows: [:] }
+	}
+
+	/// Returns the cell at `(row, col)`, or `.Empty` when absent or out of bounds.
+	pub fun Get(self, row: I64, col: I64) -> CellValue {
+		if row < 1 || row > MAX_ROW || col < 1 || col > MAX_COL { return .Empty }
+		match self.rows.Get(row) {
+			.Some(cols) => match cols.Get(col) {
+				.Some(v) => v
+				.None => .Empty
+			}
+			.None => .Empty
+		}
+	}
+
+	/// Returns `true` when `(row, col)` holds a non-empty cell.
+	pub fun Has(self, row: I64, col: I64) -> Bool {
+		match self.Get(row, col) {
+			.Empty => false
+			_ => true
+		}
+	}
+
+	/// Sets `(row, col)` to `value`; assigning `.Empty` removes the cell and prunes empty rows.
+	pub fun Set(var self, row: I64, col: I64, value: CellValue) -> Unit ! XlsxError {
+		if row < 1 || row > MAX_ROW || col < 1 || col > MAX_COL {
+			return .Err(XlsxError.New(.InvalidCellRef, "cell coordinate out of range: row " + row.ToString() + ", col " + col.ToString()))
+		}
+		match value {
+			.Empty => {
+				self.Delete(row, col)
+				return .Ok(.())
+			}
+			_ => {}
+		}
+		match self.rows.Get(row) {
+			.Some(cols) => {
+				cols.Set(col, value)
+			}
+			.None => {
+				var cols: Map[I64, CellValue] = [:]
+				cols.Set(col, value)
+				self.rows.Set(row, cols)
+			}
+		}
+		.Ok(.())
+	}
+
+	/// Removes the cell at `(row, col)`, pruning an empty row map when its last cell is removed.
+	pub fun Delete(var self, row: I64, col: I64) {
+		match self.rows.Get(row) {
+			.Some(cols) => {
+				if cols.Delete(col) && cols.Len() == 0 {
+					_ = self.rows.Delete(row)
+				}
+			}
+			.None => {}
+		}
+	}
+
+	/// Returns the number of stored non-empty cells in this sheet.
+	pub fun CellCount(self) -> I64 {
+		var total: I64 = 0
+		let keys = self.rows.Keys()
+		var i: I64 = 0
+		for i < keys.Len() {
+			match self.rows.Get(keys[i]) {
+				.Some(cols) => {
+					total += cols.Len()
+				}
+				.None => {}
+			}
+			i += 1
+		}
+		total
+	}
+
+	/// Returns the number of stored non-empty row buckets.
+	pub fun RowCount(self) -> I64 {
+		self.rows.Len()
+	}
+}
+
+/// Sparse workbook holding an ordered list of worksheets.
+pub struct Workbook {
+	pub sheets: List[Sheet]
+}
+
+def Workbook {
+	/// Creates an empty workbook (add at least one sheet before writing).
+	pub fun New() -> Workbook {
+		Workbook{ sheets: [] }
+	}
+
+	/// Appends a new empty sheet named `name` and returns its zero-based index.
+	pub fun AddSheet(var self, name: String) -> I64 ! XlsxError {
+		if name.Len() == 0 {
+			return .Err(XlsxError.New(.InvalidFormat, "sheet name must not be empty"))
+		}
+		let idx = self.sheets.Len()
+		self.sheets.Push(Sheet.New(name))
+		.Ok(idx)
+	}
+
+	/// Finds the zero-based index of the first sheet named `name`, or `.None`.
+	pub fun SheetIndex(self, name: String) -> ?I64 {
+		var i: I64 = 0
+		for i < self.sheets.Len() {
+			if self.sheets[i].name == name { return .Some(i) }
+			i += 1
+		}
+		.None
+	}
+
+	/// Sets a cell in the sheet at `sheetIdx`.
+	pub fun SetCell(var self, sheetIdx: I64, row: I64, col: I64, value: CellValue) -> Unit ! XlsxError {
+		if sheetIdx < 0 || sheetIdx >= self.sheets.Len() {
+			return .Err(XlsxError.New(.InvalidFormat, "sheet index out of range: " + sheetIdx.ToString()))
+		}
+		var sheet = self.sheets[sheetIdx]
+		try sheet.Set(row, col, value)
+		self.sheets.Set(sheetIdx, sheet)
+		.Ok(.())
+	}
+
+	/// Returns a cell from the sheet at `sheetIdx`.
+	pub fun GetCell(self, sheetIdx: I64, row: I64, col: I64) -> CellValue ! XlsxError {
+		if sheetIdx < 0 || sheetIdx >= self.sheets.Len() {
+			return .Err(XlsxError.New(.InvalidFormat, "sheet index out of range: " + sheetIdx.ToString()))
+		}
+		let sheet = self.sheets[sheetIdx]
+		.Ok(sheet.Get(row, col))
+	}
+
+	/// Returns the total number of stored non-empty cells across all sheets.
+	pub fun CellCount(self) -> I64 {
+		var total: I64 = 0
+		var i: I64 = 0
+		for i < self.sheets.Len() {
+			total += self.sheets[i].CellCount()
+			i += 1
+		}
+		total
+	}
+}

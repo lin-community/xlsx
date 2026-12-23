@@ -1,0 +1,206 @@
+//! Layer 4 real benchmarks (`lin bench . --samples 5 --time 200ms`).
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+fun BenchCellWeight(v: CellValue) -> I64 {
+	match v {
+		.Empty => 0
+		.Str(s) => s.Len() + 1
+		.Num(_) => 8
+		.Bool(_) => 1
+		.Formula(f) => f.Len() + 2
+	}
+}
+
+fun BenchFormatSamples(rows: I64, cols: I64) -> List[List[U8]] {
+	let samples: List[List[U8]] = []
+	var v: I64 = 0
+	for v < 4 {
+		let wb = match BuildMixedWorkbook(rows, cols, v) {
+			.Ok(w) => w
+			.Err(e) => panic ("bench build workbook: " + e.ToString())
+		}
+		let bytes = match Write(wb) {
+			.Ok(b) => b
+			.Err(e) => panic ("bench write workbook: " + e.ToString())
+		}
+		samples.Push(bytes)
+		v += 1
+	}
+	samples
+}
+
+@Bench
+fun BenchRead1000Rows10Cols(b: ^testing.Bench) {
+	let samples = BenchFormatSamples(1000, 10)
+	var totalBytes: I64 = 0
+	var i: I64 = 0
+	for i < samples.Len() {
+		totalBytes += samples[i].Len()
+		i += 1
+	}
+	b.SetBytes(totalBytes / samples.Len())
+	let idx: List[I64] = [0]
+	let sink: List[I64] = [0]
+	b.Iter(() => {
+		let pos = idx[0] % samples.Len()
+		idx.Set(0, idx[0] + 1)
+		match Read(samples[pos]) {
+			.Ok(wb) => {
+				let cells = wb.CellCount()
+				if cells != 10000 || wb.sheets.Len() != 1 {
+					panic "bench Read1000Rows10Cols unexpected workbook shape"
+				}
+				let sheet = wb.sheets[0]
+				let weight = BenchCellWeight(sheet.Get(1000, 10)) + BenchCellWeight(sheet.Get(500, 8))
+				sink.Set(0, sink[0] + cells + sheet.RowCount() + weight)
+				b.Keep(cells)
+			}
+			.Err(e) => panic ("bench Read1000Rows10Cols: " + e.ToString())
+		}
+	})
+	b.Keep(sink[0])
+	if sink[0] <= 0 {
+		panic "bench Read1000Rows10Cols sink was not consumed"
+	}
+}
+
+@Bench
+fun BenchWrite1000Rows10Cols(b: ^testing.Bench) {
+	let workbooks: List[Workbook] = []
+	var totalBytes: I64 = 0
+	var v: I64 = 0
+	for v < 4 {
+		let wb = match BuildMixedWorkbook(1000, 10, v) {
+			.Ok(w) => w
+			.Err(e) => panic ("bench build write workbook: " + e.ToString())
+		}
+		let probe = match Write(wb) {
+			.Ok(out) => out
+			.Err(e) => panic ("bench probe write: " + e.ToString())
+		}
+		totalBytes += probe.Len()
+		workbooks.Push(wb)
+		v += 1
+	}
+	b.SetBytes(totalBytes / 4)
+	let idx: List[I64] = [0]
+	let sink: List[I64] = [0]
+	b.Iter(() => {
+		let pos = idx[0] % workbooks.Len()
+		idx.Set(0, idx[0] + 1)
+		match Write(workbooks[pos]) {
+			.Ok(bytes) => {
+				if bytes.Len() == 0 {
+					panic "bench Write1000Rows10Cols produced empty archive"
+				}
+				sink.Set(0, sink[0] + bytes.Len())
+				b.Keep(bytes.Len())
+			}
+			.Err(e) => panic ("bench Write1000Rows10Cols: " + e.ToString())
+		}
+	})
+	b.Keep(sink[0])
+	if sink[0] <= 0 {
+		panic "bench Write1000Rows10Cols sink was not consumed"
+	}
+}
+
+@Bench
+fun BenchParseCellRef(b: ^testing.Bench) {
+	let refs: List[String] = []
+	var totalLen: I64 = 0
+	var g: I64 = 0
+	for g < 4 {
+		var i: I64 = 0
+		for i < 256 {
+			let row = 1 + (i * 97 + g * 31) % 1048576
+			let col = 1 + (i * 53 + g * 17) % 16384
+			let ref = match FormatCellRef(row, col) {
+				.Ok(s) => s
+				.Err(e) => panic ("bench format cell ref: " + e.ToString())
+			}
+			totalLen += ref.Len()
+			refs.Push(ref)
+			i += 1
+		}
+		g += 1
+	}
+	b.SetBytes(totalLen / refs.Len())
+	let idx: List[I64] = [0]
+	let sink: List[I64] = [0]
+	b.Iter(() => {
+		let pos = idx[0] % refs.Len()
+		idx.Set(0, idx[0] + 1)
+		match ParseCellRef(refs[pos]) {
+			.Ok(r) => {
+				sink.Set(0, sink[0] + r.row + r.col)
+				b.Keep(r.col)
+			}
+			.Err(e) => panic ("bench ParseCellRef: " + e.ToString())
+		}
+	})
+	b.Keep(sink[0])
+	if sink[0] <= 0 {
+		panic "bench ParseCellRef sink was not consumed"
+	}
+}
+
+fun BenchBuildDedupWorkbook(rows: I64, cols: I64, variant: I64) -> Workbook ! XlsxError {
+	var wb = Workbook.New()
+	let s = try wb.AddSheet("Dedup")
+	var r: I64 = 1
+	for r <= rows {
+		var c: I64 = 1
+		for c <= cols {
+			let key = "palette-" + ((r * 7 + c * 3 + variant) % 16).ToString()
+			try wb.SetCell(s, r, c, .Str(key))
+			c += 1
+		}
+		r += 1
+	}
+	.Ok(wb)
+}
+
+@Bench
+fun BenchSharedStringsDedup(b: ^testing.Bench) {
+	let workbooks: List[Workbook] = []
+	var totalBytes: I64 = 0
+	var v: I64 = 0
+	for v < 4 {
+		let wb = match BenchBuildDedupWorkbook(500, 10, v) {
+			.Ok(w) => w
+			.Err(e) => panic ("bench build dedup workbook: " + e.ToString())
+		}
+		let probe = match Write(wb) {
+			.Ok(out) => out
+			.Err(e) => panic ("bench probe dedup write: " + e.ToString())
+		}
+		totalBytes += probe.Len()
+		workbooks.Push(wb)
+		v += 1
+	}
+	b.SetBytes(totalBytes / 4)
+	let idx: List[I64] = [0]
+	let sink: List[I64] = [0]
+	b.Iter(() => {
+		let pos = idx[0] % workbooks.Len()
+		idx.Set(0, idx[0] + 1)
+		match Write(workbooks[pos]) {
+			.Ok(bytes) => {
+				if bytes.Len() == 0 {
+					panic "bench SharedStringsDedup produced empty archive"
+				}
+				sink.Set(0, sink[0] + bytes.Len())
+				b.Keep(bytes.Len())
+			}
+			.Err(e) => panic ("bench SharedStringsDedup: " + e.ToString())
+		}
+	})
+	b.Keep(sink[0])
+	if sink[0] <= 0 {
+		panic "bench SharedStringsDedup sink was not consumed"
+	}
+}

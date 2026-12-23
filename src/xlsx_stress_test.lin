@@ -1,0 +1,67 @@
+//! Layer 3 stress and concurrency tests: 100k-cell workbook roundtrip and 4-coroutine reads.
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+import std.time
+
+@Test
+fun TestStress10000Rows10ColsRoundTrip(t: ^testing.Test) {
+	let rows: I64 = 10000
+	let cols: I64 = 10
+	let wb = ExpectXlsxOk(t, BuildMixedWorkbook(rows, cols, 0), "build 10k x 10 workbook")
+	t.Equal(wb.CellCount(), rows * cols, "100,000 cells built")
+	t.Equal(wb.sheets.Len(), 1)
+
+	let t0 = time.NowNanos()
+	let bytes = ExpectXlsxOk(t, Write(wb), "write 10k x 10 workbook")
+	let t1 = time.NowNanos()
+	let rb = ExpectXlsxOk(t, Read(bytes), "read 10k x 10 workbook")
+	let t2 = time.NowNanos()
+	t.Log("10k x 10 write ms=" + ((t1 - t0) / 1000000).ToString() + " read ms=" + ((t2 - t1) / 1000000).ToString() + " xlsx bytes=" + bytes.Len().ToString())
+
+	t.Equal(rb.CellCount(), rows * cols, "100,000 cells read")
+	t.Equal(rb.sheets.Len(), 1)
+	t.Equal(rb.sheets[0].name, "Data")
+	t.Equal(rb.sheets[0].RowCount(), rows, "10,000 sparse row buckets")
+	t.Assert(VerifyMixedWorkbook(rb, rows, cols, 0), "all 100,000 cells exactly match roundtrip")
+}
+
+@Test
+fun TestStressSharedStringsDedupLarge(t: ^testing.Test) {
+	var wb = Workbook.New()
+	let s = t.AssertOk(wb.AddSheet("Dedup"))
+	var r: I64 = 1
+	for r <= 2000 {
+		var c: I64 = 1
+		for c <= 5 {
+			let key = "common-string-" + ((r * 7 + c * 3) % 16).ToString()
+			t.AssertOk(wb.SetCell(s, r, c, .Str(key)))
+			c += 1
+		}
+		r += 1
+	}
+	t.Equal(wb.CellCount(), 10000, "10,000 string cells")
+	let bytes = ExpectXlsxOk(t, Write(wb), "write dedup workbook")
+	let sharedXml = String.FromBytes(t.AssertOk(GetZipEntry(bytes, "xl/sharedStrings.xml")).AsSlice())
+	t.Assert(sharedXml.Contains("count=\"10000\" uniqueCount=\"16\""), "10,000 refs deduplicated to 16 unique strings")
+	t.Equal(CountOccurrences(sharedXml, ">common-string-0<"), 1, "unique shared string stored once")
+
+	let rb = ExpectXlsxOk(t, Read(bytes), "read dedup workbook")
+	t.Equal(rb.CellCount(), 10000)
+	t.Equal(rb.sheets[0].name, "Dedup")
+	var ok = true
+	r = 1
+	for r <= 2000 {
+		var c: I64 = 1
+		for c <= 5 {
+			let expected = "common-string-" + ((r * 7 + c * 3) % 16).ToString()
+			if rb.sheets[0].Get(r, c) != CellValue.Str(expected) {
+				ok = false
+			}
+			c += 1
+		}
+		r += 1
+	}
+	t.Assert(ok, "all dedup cells match")
+}

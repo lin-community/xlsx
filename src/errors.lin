@@ -1,0 +1,63 @@
+//! Structured errors shared by the XLSX reader, writer, and coordinate helpers.
+
+/// Classification of XLSX parsing, validation, and packaging failures.
+pub enum XlsxErrorKind {
+	InvalidFormat
+	MissingEntry
+	InvalidCellRef
+	InvalidSharedStringIndex
+	InvalidNumber
+	UnsupportedCellType
+	LimitExceeded
+	UnsafePath
+	ZipError
+	XmlError
+	UnsupportedEntity
+}
+
+def XlsxErrorKind: ToString {
+	/// Returns the canonical lowercase description of this error kind.
+	pub fun ToString(self) -> String {
+		match self {
+			.InvalidFormat => "invalid format"
+			.MissingEntry => "missing entry"
+			.InvalidCellRef => "invalid cell reference"
+			.InvalidSharedStringIndex => "invalid shared string index"
+			.InvalidNumber => "invalid number"
+			.UnsupportedCellType => "unsupported cell type"
+			.LimitExceeded => "limit exceeded"
+			.UnsafePath => "path traversal"
+			.ZipError => "zip error"
+			.XmlError => "xml error"
+			.UnsupportedEntity => "unsupported entity or DTD"
+		}
+	}
+}
+
+/// Structured error carrying a machine-matchable `kind` and a human-readable `message`.
+pub struct XlsxError {
+	pub kind: XlsxErrorKind
+	pub message: String
+}
+
+def XlsxError {
+	/// Creates a new error with `kind` and `message`.
+	@NoGC
+	pub fun New(kind: XlsxErrorKind, message: String) -> XlsxError {
+		XlsxError{ kind: kind; message: message }
+	}
+
+	/// Returns the structured error kind.
+	@NoGC
+	pub fun Kind(self) -> XlsxErrorKind {
+		self.kind
+	}
+}
+
+def XlsxError: ToString {
+	/// Formats this error as `"xlsx: <kind>: <message>"` (or `"xlsx: <kind>"` when empty).
+	pub fun ToString(self) -> String {
+		if self.message.Len() == 0 { return "xlsx: " + self.kind.ToString() }
+		"xlsx: " + self.kind.ToString() + ": " + self.message
+	}
+}
