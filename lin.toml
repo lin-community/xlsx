@@ -1,6 +1,6 @@
 [package]
 name = "xlsx"
-version = "0.1.1"
+version = "0.1.2"
 lin = ">=0.21.0"
 entry = "src"
 description = "Pure-Lin OOXML .xlsx reader and writer with sparse cell storage, sharedStrings deduplication, and bounded ZIP/XML parsing."
@@ -8,5 +8,5 @@ description_zh = "纯 Lin 实现的 OOXML .xlsx 读写库，支持稀疏单元�
 license = "Apache-2.0"
 
 [dependencies]
-"lin-community/gzip" = ">=0.2.4"
+"lin-community/gzip" = ">=0.3.0"
 "lin-community/xml" = ">=0.1.0"

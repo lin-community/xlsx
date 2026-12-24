@@ -310,11 +310,11 @@ def ZipArchive {
 		} else if entry.method == ZIP_METHOD_DEFLATE {
 			match gzip.DeflateDecompressWithLimit(compressed, expectedSize) {
 				.Ok(b) => b
-				.Err(msg) => {
-					if msg.Contains("limit") {
+				.Err(err) => {
+					if err.kind == .LimitExceeded {
 						return .Err(ZipLimit("entry inflate exceeds limit: " + entry.name))
 					}
-					return .Err(ZipErr("corrupt deflate stream for " + entry.name + ": " + msg))
+					return .Err(ZipErr("corrupt deflate stream for " + entry.name + ": " + err.ToString()))
 				}
 			}
 		} else {
