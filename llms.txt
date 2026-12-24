@@ -1,0 +1,57 @@
+# Lin Programming Language — LLM Reference (lin 0.21.0)
+
+> Auto-generated directly from the compiler's embedded prelude SSOT and source ASTs (`lin doc --format llms`).
+
+## Syntax & Anti-Hallucination Quick Reference
+- **Declarations**: `fun Name(a: I64, b: String) -> I64 { ... }`, `let x = 1` (immutable), `var y = 2` (mutable), `const N = 10`. Visibility: `pub`, `internal`, or private by default. No `fn`, `mut`, `:=`, or mandatory semicolons.
+- **Methods & Traits**: `def Point { pub fun Len(self) -> F64 { ... }; pub fun Move(var self, dx: F64) { ... } }` and `def Point: ToString { ... }` (use `def`, NOT `impl`).
+- **Types & Generics**: `I8/I16/I32/I64/I128/ISize`, `U8/U16/U32/U64/U128/USize`, `F16/F32/F64`, `Bool`, `Char`, `String`, `Unit` (`F16`/`I128`/`U128` are non-FFI-safe across `@Extern`/`@Export`). Generics use brackets: `List[T]`, `Map[K, V]`, `Set[T]`, `?T` (`Option[T]`), `T ! E` (`Result[T, E]`), `^T` (heap ref), `*T` (unsafe raw ptr).
+- **Literals & Strings**: list `[1, 2]`, map `["k": 1]`, empty map `[:]`, struct `Point{ x: 1; y: 2 }` (separate inline fields with `;` or newlines, NOT `,`), byte literal `b'a'`, string interpolation `"hi ${name}"`, multiline indent-stripped `"""..."""` (content begins on next line), and raw strings `#"no "escape""#` / `#"""..."""#`.
+- **Control Flow**: `if cond { ... } else { ... }`, `if let .Some(v) = opt { ... }`, `for x in xs { ... }`, `for cond { ... }` (NO `while` keyword), `match v { .Ok(x) => x; .Err(e) => ... }`, `defer { ... }`.
+- **Error Handling**: `Result[T, E]` is written `T ! E` with `.Ok(v)` / `.Err(e)`. Propagate errors with prefix `try expr` (NOT postfix `?`). Coalesce `?T` with `opt ?? fallback`.
+- **Concurrency**: `let tk = spawn { ... }; tk.Join()`, `Channel[T].New(cap)` (`ch <- v`, `<-ch`), `Mutex[T].New(init)` (`.With[R]((st) => ...)` / `.Get()` / `.Set(v)`).
+- **Attributes & Testing**: `@Test fun TestFoo(t: ^testing.Test)`, `@Bench fun BenchFoo(b: ^testing.Bench)`, `@Derive(.Ord, .ToString)`, `@When(BuildTarget.OS == .Windows)`, `@file:When(...)`, `@Embed("file")`, `@Extern("sym", abi: "c")`.
+- **Machine-Readable CLI**: `lin check --format json`, `lin build --format json`, `lin test --format json`, `lin inspect --format json`, `lin targets --format json`, `lin doc --format llms`, `lin mcp`.
+
+## Module `src`
+1-based Excel A1 coordinate parsing and formatting (`A1`, `Z1`, `AA1`, `XFD1048576`).
+- `pub fun ParseCellRef(ref: String) -> Result[CellRef,XlsxError]` — Parses an uppercase A1 reference into a 1-based `CellRef`.
+- `pub fun FormatCellRef(row: I64, col: I64) -> Result[String,XlsxError]` — Formats a validated 1-based `(row, col)` as an A1 reference string.
+- `pub enum XlsxErrorKind { InvalidFormat MissingEntry InvalidCellRef InvalidSharedStringIndex InvalidNumber UnsupportedCellType LimitExceeded UnsafePath ZipError XmlError UnsupportedEntity }` — Classification of XLSX parsing, validation, and packaging failures.
+- `pub fun XlsxErrorKind.ToString(self) -> String` — Returns the canonical lowercase description of this error kind.
+- `pub struct XlsxError { pub kind: XlsxErrorKind pub message: String }` — Structured error carrying a machine-matchable `kind` and a human-readable `message`.
+- `pub fun XlsxError.New(kind: XlsxErrorKind, message: String) -> XlsxError` — Creates a new error with `kind` and `message`.
+- `pub fun XlsxError.Kind(self) -> XlsxErrorKind` — Returns the structured error kind.
+- `pub fun XlsxError.ToString(self) -> String` — Formats this error as `"xlsx: <kind>: <message>"` (or `"xlsx: <kind>"` when empty).
+- `pub fun Read(data: List[U8]) -> Result[Workbook,XlsxError]` — Reads `.xlsx` bytes into a `Workbook` using default `XlsxLimits`.
+- `pub fun ReadWithLimits(data: List[U8], limits: XlsxLimits) -> Result[Workbook,XlsxError]` — Reads `.xlsx` bytes into a `Workbook` enforcing explicit ZIP/XML/cell/sheet `limits`.
+- `pub const MAX_ROW: I64` — Excel worksheet maximum row index (1-based).
+- `pub const MAX_COL: I64` — Excel worksheet maximum column index (1-based, column `XFD`).
+- `pub struct XlsxLimits { pub maxEntryBytes: I64 pub maxTotalBytes: I64 pub maxCells: I64 pub maxSheets: I64 }` — Resource limits enforced before and during XLSX reading and writing.
+- `pub fun XlsxLimits.Default() -> XlsxLimits` — Returns the default limits: 32 MiB per entry, 64 MiB total, 1M cells, 256 sheets.
+- `pub fun XlsxLimits.New(maxEntryBytes: I64, maxTotalBytes: I64, maxCells: I64, maxSheets: I64) -> XlsxLimits` — Creates custom limits. All values must be non-negative.
+- `pub fun XlsxLimits.IsValid(self) -> Bool` — Returns `true` when every limit is non-negative.
+- `pub enum CellValue { Empty Str(String) Num(F64) Bool(Bool) Formula(String) }` — Value stored in a worksheet cell. `Empty` cells are kept out of sparse storage.
+- `pub fun CellValue.ToString(self) -> String` — Formats a cell value for display: strings verbatim, formulas prefixed with `=`.
+- `pub fun CellValue.Eq(self, other: CellValue) -> Bool` — Compares two cell values structurally; numeric values compare by IEEE-754 `==`.
+- `pub struct CellRef { pub row: I64 pub col: I64 }` — 1-based Excel cell reference `(row, col)`; `A1` is `(1, 1)`, `XFD1048576` is `(1048576, 16384)`.
+- `pub fun CellRef.New(row: I64, col: I64) -> CellRef` — Creates a 1-based cell reference value.
+- `pub fun CellRef.Eq(self, other: CellRef) -> Bool` — Compares two cell references by row and column.
+- `pub struct Sheet { pub name: String pub rows: Map[I64,Map[I64,CellValue]] }` — Sparse worksheet: `rows[row][col] -> CellValue` with 1-based coordinates.
+- `pub fun Sheet.New(name: String) -> Sheet` — Creates an empty worksheet with `name`.
+- `pub fun Sheet.Get(self, row: I64, col: I64) -> CellValue` — Returns the cell at `(row, col)`, or `.Empty` when absent or out of bounds.
+- `pub fun Sheet.Has(self, row: I64, col: I64) -> Bool` — Returns `true` when `(row, col)` holds a non-empty cell.
+- `pub fun Sheet.Set(var self, row: I64, col: I64, value: CellValue) -> Result[Unit,XlsxError]` — Sets `(row, col)` to `value`; assigning `.Empty` removes the cell and prunes empty rows.
+- `pub fun Sheet.Delete(var self, row: I64, col: I64)` — Removes the cell at `(row, col)`, pruning an empty row map when its last cell is removed.
+- `pub fun Sheet.CellCount(self) -> I64` — Returns the number of stored non-empty cells in this sheet.
+- `pub fun Sheet.RowCount(self) -> I64` — Returns the number of stored non-empty row buckets.
+- `pub struct Workbook { pub sheets: List[Sheet] }` — Sparse workbook holding an ordered list of worksheets.
+- `pub fun Workbook.New() -> Workbook` — Creates an empty workbook (add at least one sheet before writing).
+- `pub fun Workbook.AddSheet(var self, name: String) -> Result[I64,XlsxError]` — Appends a new empty sheet named `name` and returns its zero-based index.
+- `pub fun Workbook.SheetIndex(self, name: String) -> Option[I64]` — Finds the zero-based index of the first sheet named `name`, or `.None`.
+- `pub fun Workbook.SetCell(var self, sheetIdx: I64, row: I64, col: I64, value: CellValue) -> Result[Unit,XlsxError]` — Sets a cell in the sheet at `sheetIdx`.
+- `pub fun Workbook.GetCell(self, sheetIdx: I64, row: I64, col: I64) -> Result[CellValue,XlsxError]` — Returns a cell from the sheet at `sheetIdx`.
+- `pub fun Workbook.CellCount(self) -> I64` — Returns the total number of stored non-empty cells across all sheets.
+- `pub fun Write(wb: Workbook) -> Result[List[U8],XlsxError]` — Writes `wb` to `.xlsx` bytes using default `XlsxLimits`.
+- `pub fun WriteWithLimits(wb: Workbook, limits: XlsxLimits) -> Result[List[U8],XlsxError]` — Writes `wb` to `.xlsx` bytes enforcing explicit `limits` (sheets, cells, XML values).
+
