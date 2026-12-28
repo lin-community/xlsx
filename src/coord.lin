@@ -15,7 +15,9 @@ pub fun ParseCellRef(ref: String) -> CellRef ! XlsxError {
 	var letters: I64 = 0
 	for i < n {
 		let b = bytes[i]
-		if b < b'A' || b > b'Z' { break }
+		if b < b'A' || b > b'Z' {
+			break
+		}
 		col = col * 26 + (b - b'A') as I64 + 1
 		if col > MAX_COL {
 			return .Err(XlsxError.New(.InvalidCellRef, "column out of range: " + ref))
@@ -76,7 +78,10 @@ fun AppendCellRef(sb: StringBuilder, row: I64, col: I64) {
 /// Formats a validated 1-based `(row, col)` as an A1 reference string.
 pub fun FormatCellRef(row: I64, col: I64) -> String ! XlsxError {
 	if row < 1 || row > MAX_ROW || col < 1 || col > MAX_COL {
-		return .Err(XlsxError.New(.InvalidCellRef, "cell coordinate out of range: row " + row.ToString() + ", col " + col.ToString()))
+		return .Err(XlsxError.New(
+			.InvalidCellRef,
+			"cell coordinate out of range: row " + row.ToString() + ", col " + col.ToString(),
+		))
 	}
 	let sb = StringBuilder.WithCapacity(8)
 	AppendCellRef(sb, row, col)

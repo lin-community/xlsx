@@ -124,7 +124,9 @@ def Sheet {
 
 	/// Returns the cell at `(row, col)`, or `.Empty` when absent or out of bounds.
 	pub fun Get(self, row: I64, col: I64) -> CellValue {
-		if row < 1 || row > MAX_ROW || col < 1 || col > MAX_COL { return .Empty }
+		if row < 1 || row > MAX_ROW || col < 1 || col > MAX_COL {
+			return .Empty
+		}
 		match self.rows.Get(row) {
 			.Some(cols) => match cols.Get(col) {
 				.Some(v) => v
@@ -145,7 +147,10 @@ def Sheet {
 	/// Sets `(row, col)` to `value`; assigning `.Empty` removes the cell and prunes empty rows.
 	pub fun Set(var self, row: I64, col: I64, value: CellValue) -> Unit ! XlsxError {
 		if row < 1 || row > MAX_ROW || col < 1 || col > MAX_COL {
-			return .Err(XlsxError.New(.InvalidCellRef, "cell coordinate out of range: row " + row.ToString() + ", col " + col.ToString()))
+			return .Err(XlsxError.New(
+				.InvalidCellRef,
+				"cell coordinate out of range: row " + row.ToString() + ", col " + col.ToString(),
+			))
 		}
 		match value {
 			.Empty => {
@@ -159,7 +164,7 @@ def Sheet {
 				cols.Set(col, value)
 			}
 			.None => {
-				var cols: Map[I64, CellValue] = [:]
+				let cols: Map[I64, CellValue] = [:]
 				cols.Set(col, value)
 				self.rows.Set(row, cols)
 			}
@@ -227,7 +232,9 @@ def Workbook {
 	pub fun SheetIndex(self, name: String) -> ?I64 {
 		var i: I64 = 0
 		for i < self.sheets.Len() {
-			if self.sheets[i].name == name { return .Some(i) }
+			if self.sheets[i].name == name {
+				return .Some(i)
+			}
 			i += 1
 		}
 		.None

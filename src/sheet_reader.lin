@@ -65,7 +65,9 @@ fun ParseCellValue(doc: xml.XmlDoc, cellIdx: I32, shared: List[String]) -> CellV
 		}
 		guard += 1
 	}
-	if formulaPresent { return .Ok(.Formula(formulaText)) }
+	if formulaPresent {
+		return .Ok(.Formula(formulaText))
+	}
 	if cellType == "s" {
 		if !valuePresent {
 			return .Err(XlsxError.New(.InvalidSharedStringIndex, "shared string cell has no <v> index"))
@@ -80,11 +82,15 @@ fun ParseCellValue(doc: xml.XmlDoc, cellIdx: I32, shared: List[String]) -> CellV
 		return .Ok(.Str(shared[idx]))
 	}
 	if cellType == "inlineStr" {
-		if !inlinePresent { return .Ok(.Empty) }
+		if !inlinePresent {
+			return .Ok(.Empty)
+		}
 		return .Ok(.Str(inlineText))
 	}
 	if cellType == "str" {
-		if !valuePresent { return .Ok(.Empty) }
+		if !valuePresent {
+			return .Ok(.Empty)
+		}
 		return .Ok(.Str(valueText))
 	}
 	if cellType == "b" {
@@ -92,8 +98,12 @@ fun ParseCellValue(doc: xml.XmlDoc, cellIdx: I32, shared: List[String]) -> CellV
 			return .Err(XlsxError.New(.InvalidFormat, "boolean cell has no <v> value"))
 		}
 		let t = valueText.Trim()
-		if t == "1" || t == "true" || t == "TRUE" { return .Ok(.Bool(true)) }
-		if t == "0" || t == "false" || t == "FALSE" { return .Ok(.Bool(false)) }
+		if t == "1" || t == "true" || t == "TRUE" {
+			return .Ok(.Bool(true))
+		}
+		if t == "0" || t == "false" || t == "FALSE" {
+			return .Ok(.Bool(false))
+		}
 		return .Err(XlsxError.New(.InvalidFormat, "invalid boolean cell value: " + valueText))
 	}
 	if cellType == "e" || cellType == "d" {
@@ -102,9 +112,13 @@ fun ParseCellValue(doc: xml.XmlDoc, cellIdx: I32, shared: List[String]) -> CellV
 	if cellType != "" && cellType != "n" {
 		return .Err(XlsxError.New(.UnsupportedCellType, "unsupported cell type: " + cellType))
 	}
-	if !valuePresent { return .Ok(.Empty) }
+	if !valuePresent {
+		return .Ok(.Empty)
+	}
 	let trimmed = valueText.Trim()
-	if trimmed.Len() == 0 { return .Ok(.Empty) }
+	if trimmed.Len() == 0 {
+		return .Ok(.Empty)
+	}
 	let num = match F64.Parse(trimmed) {
 		.Some(v) => v
 		.None => return .Err(XlsxError.New(.InvalidNumber, "invalid numeric cell value: " + valueText))
@@ -297,7 +311,13 @@ fun ResolveTarget(baseDir: String, target: String) -> String ! XlsxError {
 	ValidateZipEntryName(combined)
 }
 
-fun ParseSheetXml(doc: xml.XmlDoc, name: String, limits: XlsxLimits, cellCounter: List[I64], shared: List[String]) -> Sheet ! XlsxError {
+fun ParseSheetXml(
+	doc: xml.XmlDoc,
+	name: String,
+	limits: XlsxLimits,
+	cellCounter: List[I64],
+	shared: List[String],
+) -> Sheet ! XlsxError {
 	let rootIdx = try RequireRoot(doc, "worksheet", "worksheet")
 	var out = Sheet.New(name)
 	let sheetDataIdx = match FindChildElement(doc, rootIdx, "sheetData") {
@@ -360,13 +380,19 @@ fun ParseSheetXml(doc: xml.XmlDoc, name: String, limits: XlsxLimits, cellCounter
 													}
 													if !hasRef {
 														if cellCol < 1 || cellCol > MAX_COL {
-															return .Err(XlsxError.New(.InvalidCellRef, "cell column out of range: " + cellCol.ToString()))
+															return .Err(XlsxError.New(
+																.InvalidCellRef,
+																"cell column out of range: " + cellCol.ToString(),
+															))
 														}
 													}
 													nextCol = cellCol
 													cellCounter[0] += 1
 													if cellCounter[0] > limits.maxCells {
-														return .Err(XlsxError.New(.LimitExceeded, "cell count exceeds limit " + limits.maxCells.ToString()))
+														return .Err(XlsxError.New(
+															.LimitExceeded,
+															"cell count exceeds limit " + limits.maxCells.ToString(),
+														))
 													}
 													let val = try ParseCellValue(doc, cchild, shared)
 													match val {

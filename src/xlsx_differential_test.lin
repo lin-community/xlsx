@@ -11,7 +11,7 @@ struct DiffRng {
 
 def DiffRng {
 	fun New(seed: U64) -> DiffRng {
-		DiffRng{ state: seed ^ 0x9E3779B97F4A7C15 as U64 }
+		DiffRng{ state: seed ^ (0x9E3779B97F4A7C15 as U64) }
 	}
 
 	fun Next(var self) -> U64 {
@@ -19,9 +19,9 @@ def DiffRng {
 		if x == 0u64 {
 			x = 0x9E3779B97F4A7C15u64
 		}
-		x = x ^ x << 13u64
-		x = x ^ x >> 7u64
-		x = x ^ x << 17u64
+		x = x ^ (x << 13u64)
+		x = x ^ (x >> 7u64)
+		x = x ^ (x << 17u64)
 		self.state = x
 		x
 	}
@@ -88,12 +88,16 @@ fun TestDifferentialCellRefFormatAndParse(t: ^testing.Test) {
 
 fun DiffValue(seed: U64, row: I64, col: I64) -> CellValue {
 	let kind = seed % 5
-	if kind == 0 { return .Str("s-" + (seed % 37).ToString() + " & <\"'>") }
+	if kind == 0 {
+		return .Str("s-" + (seed % 37).ToString() + " & <\"'>")
+	}
 	if kind == 1 {
 		let raw = (seed % 20000) as I64
 		return .Num(raw as F64 / 4.0 - 2500.0)
 	}
-	if kind == 2 { return .Bool(seed % 2 == 0) }
+	if kind == 2 {
+		return .Bool(seed % 2 == 0)
+	}
 	if kind == 3 {
 		return .Formula("SUM(A" + row.ToString() + ":B" + col.ToString() + ")+" + (seed % 100).ToString())
 	}
@@ -133,13 +137,19 @@ fun TestDifferentialRandomSparseWorkbooks(t: ^testing.Test) {
 }
 
 fun VerifyRandomMatches(a: Workbook, b: Workbook) -> Bool {
-	if a.sheets.Len() != b.sheets.Len() { return false }
+	if a.sheets.Len() != b.sheets.Len() {
+		return false
+	}
 	var si: I64 = 0
 	for si < a.sheets.Len() {
 		let sa = a.sheets[si]
 		let sb = b.sheets[si]
-		if sa.name != sb.name { return false }
-		if sa.CellCount() != sb.CellCount() { return false }
+		if sa.name != sb.name {
+			return false
+		}
+		if sa.CellCount() != sb.CellCount() {
+			return false
+		}
 		let rows = sa.rows.Keys()
 		var ri: I64 = 0
 		for ri < rows.Len() {
@@ -156,7 +166,9 @@ fun VerifyRandomMatches(a: Workbook, b: Workbook) -> Bool {
 				let col = colKeys[ci]
 				let av = sa.Get(row, col)
 				let bv = sb.Get(row, col)
-				if av != bv { return false }
+				if av != bv {
+					return false
+				}
 				ci += 1
 			}
 			ri += 1

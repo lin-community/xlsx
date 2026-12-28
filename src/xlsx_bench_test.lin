@@ -44,7 +44,7 @@ fun BenchRead1000Rows10Cols(b: ^testing.Bench) {
 	b.SetBytes(totalBytes / samples.Len())
 	let idx: List[I64] = [0]
 	let sink: List[I64] = [0]
-	b.Iter(() => {
+	b.Iter { =>
 		let pos = idx[0] % samples.Len()
 		idx.Set(0, idx[0] + 1)
 		match Read(samples[pos]) {
@@ -60,7 +60,7 @@ fun BenchRead1000Rows10Cols(b: ^testing.Bench) {
 			}
 			.Err(e) => panic ("bench Read1000Rows10Cols: " + e.ToString())
 		}
-	})
+	}
 	b.Keep(sink[0])
 	if sink[0] <= 0 {
 		panic "bench Read1000Rows10Cols sink was not consumed"
@@ -88,7 +88,7 @@ fun BenchWrite1000Rows10Cols(b: ^testing.Bench) {
 	b.SetBytes(totalBytes / 4)
 	let idx: List[I64] = [0]
 	let sink: List[I64] = [0]
-	b.Iter(() => {
+	b.Iter { =>
 		let pos = idx[0] % workbooks.Len()
 		idx.Set(0, idx[0] + 1)
 		match Write(workbooks[pos]) {
@@ -101,7 +101,7 @@ fun BenchWrite1000Rows10Cols(b: ^testing.Bench) {
 			}
 			.Err(e) => panic ("bench Write1000Rows10Cols: " + e.ToString())
 		}
-	})
+	}
 	b.Keep(sink[0])
 	if sink[0] <= 0 {
 		panic "bench Write1000Rows10Cols sink was not consumed"
@@ -131,7 +131,7 @@ fun BenchParseCellRef(b: ^testing.Bench) {
 	b.SetBytes(totalLen / refs.Len())
 	let idx: List[I64] = [0]
 	let sink: List[I64] = [0]
-	b.Iter(() => {
+	b.Iter { =>
 		let pos = idx[0] % refs.Len()
 		idx.Set(0, idx[0] + 1)
 		match ParseCellRef(refs[pos]) {
@@ -141,7 +141,7 @@ fun BenchParseCellRef(b: ^testing.Bench) {
 			}
 			.Err(e) => panic ("bench ParseCellRef: " + e.ToString())
 		}
-	})
+	}
 	b.Keep(sink[0])
 	if sink[0] <= 0 {
 		panic "bench ParseCellRef sink was not consumed"
@@ -185,7 +185,7 @@ fun BenchSharedStringsDedup(b: ^testing.Bench) {
 	b.SetBytes(totalBytes / 4)
 	let idx: List[I64] = [0]
 	let sink: List[I64] = [0]
-	b.Iter(() => {
+	b.Iter { =>
 		let pos = idx[0] % workbooks.Len()
 		idx.Set(0, idx[0] + 1)
 		match Write(workbooks[pos]) {
@@ -198,7 +198,7 @@ fun BenchSharedStringsDedup(b: ^testing.Bench) {
 			}
 			.Err(e) => panic ("bench SharedStringsDedup: " + e.ToString())
 		}
-	})
+	}
 	b.Keep(sink[0])
 	if sink[0] <= 0 {
 		panic "bench SharedStringsDedup sink was not consumed"

@@ -32,7 +32,9 @@ fun SheetEntryPath(sheetIndex: I64) -> String {
 
 fun PreserveSpace(s: String) -> Bool {
 	let n = s.Len()
-	if n == 0 { return false }
+	if n == 0 {
+		return false
+	}
 	let first = s.ByteAt(0)
 	let last = s.ByteAt(n - 1)
 	if first == b' ' || first == b'\t' || first == b'\n' || first == b'\r' {
@@ -45,7 +47,9 @@ fun PreserveSpace(s: String) -> Bool {
 	var i: I64 = 0
 	for i < n {
 		let b = bytes[i]
-		if b == b'\n' || b == b'\r' || b == b'\t' { return true }
+		if b == b'\n' || b == b'\r' || b == b'\t' {
+			return true
+		}
 		i += 1
 	}
 	false
@@ -53,17 +57,17 @@ fun PreserveSpace(s: String) -> Bool {
 
 fun BuildContentTypesXml(sheetCount: I64) -> String {
 	let sb = StringBuilder.WithCapacity(512 + sheetCount * 140)
-	sb.Append("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>")
-	sb.Append("<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">")
-	sb.Append("<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>")
-	sb.Append("<Default Extension=\"xml\" ContentType=\"application/xml\"/>")
-	sb.Append("<Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>")
-	sb.Append("<Override PartName=\"/xl/sharedStrings.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml\"/>")
+	sb.Append(#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#)
+	sb.Append(#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#)
+	sb.Append(#"<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>"#)
+	sb.Append(#"<Default Extension="xml" ContentType="application/xml"/>"#)
+	sb.Append(#"<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>"#)
+	sb.Append(#"<Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/>"#)
 	var i: I64 = 0
 	for i < sheetCount {
 		sb.Append("<Override PartName=\"/")
 		sb.Append(SheetEntryPath(i))
-		sb.Append("\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>")
+		sb.Append(#"" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>"#)
 		i += 1
 	}
 	sb.Append("</Types>")
@@ -72,62 +76,62 @@ fun BuildContentTypesXml(sheetCount: I64) -> String {
 
 fun BuildRootRelsXml() -> String {
 	let sb = StringBuilder.WithCapacity(320)
-	sb.Append("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>")
-	sb.Append("<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">")
-	sb.Append("<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/>")
+	sb.Append(#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#)
+	sb.Append(#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#)
+	sb.Append(#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>"#)
 	sb.Append("</Relationships>")
 	sb.Build()
 }
 
 fun BuildWorkbookXml(wb: Workbook) -> String ! XlsxError {
 	let sb = StringBuilder.WithCapacity(256 + wb.sheets.Len() * 96)
-	sb.Append("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>")
-	sb.Append("<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">")
+	sb.Append(#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#)
+	sb.Append(#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">"#)
 	sb.Append("<sheets>")
 	var i: I64 = 0
 	for i < wb.sheets.Len() {
 		let name = try EscapeAttrChecked(wb.sheets[i].name, "sheet name")
 		sb.Append("<sheet name=\"")
 		sb.Append(name)
-		sb.Append("\" sheetId=\"")
+		sb.Append(#"" sheetId=""#)
 		sb.AppendI64(i + 1)
-		sb.Append("\" r:id=\"rId")
+		sb.Append(#"" r:id="rId"#)
 		sb.AppendI64(i + 1)
 		sb.Append("\"/>")
 		i += 1
 	}
 	sb.Append("</sheets>")
-	sb.Append("<calcPr calcId=\"0\" fullCalcOnLoad=\"1\"/>")
+	sb.Append(#"<calcPr calcId="0" fullCalcOnLoad="1"/>"#)
 	sb.Append("</workbook>")
 	.Ok(sb.Build())
 }
 
 fun BuildWorkbookRelsXml(sheetCount: I64) -> String {
 	let sb = StringBuilder.WithCapacity(256 + sheetCount * 190)
-	sb.Append("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>")
-	sb.Append("<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">")
+	sb.Append(#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#)
+	sb.Append(#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#)
 	var i: I64 = 0
 	for i < sheetCount {
 		sb.Append("<Relationship Id=\"rId")
 		sb.AppendI64(i + 1)
-		sb.Append("\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet")
+		sb.Append(#"" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet"#)
 		sb.AppendI64(i + 1)
 		sb.Append(".xml\"/>")
 		i += 1
 	}
 	sb.Append("<Relationship Id=\"rId")
 	sb.AppendI64(sheetCount + 1)
-	sb.Append("\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings\" Target=\"sharedStrings.xml\"/>")
+	sb.Append(#"" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/>"#)
 	sb.Append("</Relationships>")
 	sb.Build()
 }
 
 fun BuildSharedStringsXml(shared: List[String], stringRefs: I64) -> String ! XlsxError {
 	let sb = StringBuilder.WithCapacity(256 + shared.Len() * 24)
-	sb.Append("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>")
-	sb.Append("<sst xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" count=\"")
+	sb.Append(#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#)
+	sb.Append(#"<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count=""#)
 	sb.AppendI64(stringRefs)
-	sb.Append("\" uniqueCount=\"")
+	sb.Append(#"" uniqueCount=""#)
 	sb.AppendI64(shared.Len())
 	sb.Append("\">")
 	var i: I64 = 0
@@ -136,7 +140,7 @@ fun BuildSharedStringsXml(shared: List[String], stringRefs: I64) -> String ! Xls
 		let esc = try EscapeTextChecked(s, "shared string")
 		sb.Append("<si><t")
 		if PreserveSpace(s) {
-			sb.Append(" xml:space=\"preserve\"")
+			sb.Append(#" xml:space="preserve""#)
 		}
 		sb.Append(">")
 		sb.Append(esc)
@@ -150,8 +154,8 @@ fun BuildSharedStringsXml(shared: List[String], stringRefs: I64) -> String ! Xls
 fun BuildSheetXml(sheet: Sheet, sharedMap: Map[String, I64]) -> String ! XlsxError {
 	let cellCount = sheet.CellCount()
 	let sb = StringBuilder.WithCapacity(cellCount * 32 + 256)
-	sb.Append("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>")
-	sb.Append("<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData>")
+	sb.Append(#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#)
+	sb.Append(#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>"#)
 	let rowKeys = sheet.rows.Keys()
 	rowKeys.Sort()
 	var ri: I64 = 0
@@ -186,13 +190,16 @@ fun BuildSheetXml(sheet: Sheet, sharedMap: Map[String, I64]) -> String ! XlsxErr
 							}
 							sb.Append("<c r=\"")
 							AppendCellRef(sb, row, col)
-							sb.Append("\" t=\"s\"><v>")
+							sb.Append(#"" t="s"><v>"#)
 							sb.AppendI64(idx)
 							sb.Append("</v></c>")
 						}
 						.Num(v) => {
 							if !math.IsFinite(v) {
-								return .Err(XlsxError.New(.InvalidNumber, "non-finite numeric cell at row " + row.ToString() + ", col " + col.ToString()))
+								return .Err(XlsxError.New(
+									.InvalidNumber,
+									"non-finite numeric cell at row " + row.ToString() + ", col " + col.ToString(),
+								))
 							}
 							sb.Append("<c r=\"")
 							AppendCellRef(sb, row, col)
@@ -204,9 +211,9 @@ fun BuildSheetXml(sheet: Sheet, sharedMap: Map[String, I64]) -> String ! XlsxErr
 							sb.Append("<c r=\"")
 							AppendCellRef(sb, row, col)
 							if b {
-								sb.Append("\" t=\"b\"><v>1</v></c>")
+								sb.Append(#"" t="b"><v>1</v></c>"#)
 							} else {
-								sb.Append("\" t=\"b\"><v>0</v></c>")
+								sb.Append(#"" t="b"><v>0</v></c>"#)
 							}
 						}
 						.Formula(f) => {
@@ -249,7 +256,10 @@ pub fun WriteWithLimits(wb: Workbook, limits: XlsxLimits) -> List[U8] ! XlsxErro
 		return .Err(XlsxError.New(.InvalidFormat, "workbook must contain at least one worksheet"))
 	}
 	if sheetCount > limits.maxSheets {
-		return .Err(XlsxError.New(.LimitExceeded, "sheet count " + sheetCount.ToString() + " exceeds limit " + limits.maxSheets.ToString()))
+		return .Err(XlsxError.New(
+			.LimitExceeded,
+			"sheet count " + sheetCount.ToString() + " exceeds limit " + limits.maxSheets.ToString(),
+		))
 	}
 
 	let sharedMap: Map[String, I64] = [:]
@@ -289,7 +299,10 @@ pub fun WriteWithLimits(wb: Workbook, limits: XlsxLimits) -> List[U8] ! XlsxErro
 							.Str(s) => {
 								totalCells += 1
 								if totalCells > limits.maxCells {
-									return .Err(XlsxError.New(.LimitExceeded, "cell count exceeds limit " + limits.maxCells.ToString()))
+									return .Err(XlsxError.New(
+										.LimitExceeded,
+										"cell count exceeds limit " + limits.maxCells.ToString(),
+									))
 								}
 								if !sharedMap.Has(s) {
 									sharedMap.Set(s, shared.Len())
@@ -300,22 +313,34 @@ pub fun WriteWithLimits(wb: Workbook, limits: XlsxLimits) -> List[U8] ! XlsxErro
 							.Num(v) => {
 								totalCells += 1
 								if totalCells > limits.maxCells {
-									return .Err(XlsxError.New(.LimitExceeded, "cell count exceeds limit " + limits.maxCells.ToString()))
+									return .Err(XlsxError.New(
+										.LimitExceeded,
+										"cell count exceeds limit " + limits.maxCells.ToString(),
+									))
 								}
 								if !math.IsFinite(v) {
-									return .Err(XlsxError.New(.InvalidNumber, "non-finite numeric cell at row " + row.ToString() + ", col " + col.ToString()))
+									return .Err(XlsxError.New(
+										.InvalidNumber,
+										"non-finite numeric cell at row " + row.ToString() + ", col " + col.ToString(),
+									))
 								}
 							}
 							.Bool(_) => {
 								totalCells += 1
 								if totalCells > limits.maxCells {
-									return .Err(XlsxError.New(.LimitExceeded, "cell count exceeds limit " + limits.maxCells.ToString()))
+									return .Err(XlsxError.New(
+										.LimitExceeded,
+										"cell count exceeds limit " + limits.maxCells.ToString(),
+									))
 								}
 							}
 							.Formula(_) => {
 								totalCells += 1
 								if totalCells > limits.maxCells {
-									return .Err(XlsxError.New(.LimitExceeded, "cell count exceeds limit " + limits.maxCells.ToString()))
+									return .Err(XlsxError.New(
+										.LimitExceeded,
+										"cell count exceeds limit " + limits.maxCells.ToString(),
+									))
 								}
 							}
 						}

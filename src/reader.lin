@@ -50,7 +50,10 @@ pub fun ReadWithLimits(data: List[U8], limits: XlsxLimits) -> Workbook ! XlsxErr
 	let wbDoc = try ParseXmlBytes(wbBytes, limits, "xl/workbook.xml")
 	let sheetRefs = try ParseWorkbookXml(wbDoc)
 	if sheetRefs.Len() > limits.maxSheets {
-		return .Err(XlsxError.New(.LimitExceeded, "sheet count " + sheetRefs.Len().ToString() + " exceeds limit " + limits.maxSheets.ToString()))
+		return .Err(XlsxError.New(
+			.LimitExceeded,
+			"sheet count " + sheetRefs.Len().ToString() + " exceeds limit " + limits.maxSheets.ToString(),
+		))
 	}
 
 	let wbRelsBytes = try ReadEntryBytes(archive, "xl/_rels/workbook.xml.rels", limits, budget)

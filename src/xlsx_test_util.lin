@@ -51,7 +51,8 @@ fun AssertSheetEqual(t: ^testing.Test, a: Sheet, b: Sheet, label: String) {
 			let av = a.Get(row, col)
 			let bv = b.Get(row, col)
 			if CellDesc(av) != CellDesc(bv) {
-				t.Fail(label + ": cell mismatch at " + row.ToString() + "," + col.ToString() + ": " + CellDesc(av) + " vs " + CellDesc(bv))
+				t.Fail(label + ": cell mismatch at " + row.ToString() + "," + col.ToString() + ": " +
+					CellDesc(av) + " vs " + CellDesc(bv))
 			}
 			ci += 1
 		}
@@ -69,10 +70,14 @@ fun AssertWorkbookEqual(t: ^testing.Test, a: Workbook, b: Workbook, label: Strin
 }
 
 fun BytesEqualBytes(a: List[U8], b: List[U8]) -> Bool {
-	if a.Len() != b.Len() { return false }
+	if a.Len() != b.Len() {
+		return false
+	}
 	var i: I64 = 0
 	for i < a.Len() {
-		if a[i] != b[i] { return false }
+		if a[i] != b[i] {
+			return false
+		}
 		i += 1
 	}
 	true
@@ -89,7 +94,9 @@ fun ZeroBytes(count: I64) -> List[U8] {
 }
 
 fun CountOccurrences(haystack: String, needle: String) -> I64 {
-	if needle.Len() == 0 { return 0 }
+	if needle.Len() == 0 {
+		return 0
+	}
 	var count: I64 = 0
 	var pos: I64 = 0
 	let n = haystack.Len()
@@ -127,7 +134,13 @@ fun GetZipEntry(data: List[U8], name: String) -> List[U8] ! XlsxError {
 }
 
 // Rebuilds a ZIP archive from `source` entries, optionally skipping one name and appending one extra entry.
-fun RebuildZip(source: List[U8], skipName: String, extraName: String, extraData: List[U8], useDeflate: Bool) -> List[U8] ! XlsxError {
+fun RebuildZip(
+	source: List[U8],
+	skipName: String,
+	extraName: String,
+	extraData: List[U8],
+	useDeflate: Bool,
+) -> List[U8] ! XlsxError {
 	let src = try ZipArchive.Open(source)
 	var w = ZipWriter.New()
 	let entries = src.Entries()
@@ -136,7 +149,11 @@ fun RebuildZip(source: List[U8], skipName: String, extraName: String, extraData:
 		let e = entries[i]
 		if e.name != skipName {
 			let bytes = try src.ReadEntryWithLimit(e, e.uncompressedSize as I64)
-			let method = if useDeflate { ZIP_METHOD_DEFLATE } else { ZIP_METHOD_STORE }
+			let method = if useDeflate {
+				ZIP_METHOD_DEFLATE
+			} else {
+				ZIP_METHOD_STORE
+			}
 			try w.AddBytes(e.name, bytes, method)
 		}
 		i += 1
@@ -148,7 +165,15 @@ fun RebuildZip(source: List[U8], skipName: String, extraName: String, extraData:
 }
 
 // Minimal valid single-entry raw ZIP with customizable flags, externalAttr, and declared size (for adversarial tests).
-fun BuildRawSingleEntryZipWithMeta(name: String, payload: List[U8], declaredSize: U32, flags: U16, externalAttr: U32, method: U16, crc: U32) -> List[U8] {
+fun BuildRawSingleEntryZipWithMeta(
+	name: String,
+	payload: List[U8],
+	declaredSize: U32,
+	flags: U16,
+	externalAttr: U32,
+	method: U16,
+	crc: U32,
+) -> List[U8] {
 	let out: List[U8] = []
 	let compSize = payload.Len() as U32
 	let nameBytes = ZipStringToBytes(name)
@@ -216,31 +241,32 @@ fun BuildRawSingleEntryZip(name: String, payload: List[U8], declaredSize: U32) -
 }
 
 fun PushU16LE(out: List[U8], v: U16) {
-	out.Push((v & 0xFF as U16) as U8)
-	out.Push((v >> 8 & 0xFF as U16) as U8)
+	out.Push((v & (0xFF as U16)) as U8)
+	out.Push(((v >> 8) & (0xFF as U16)) as U8)
 }
 
 fun PushU32LE(out: List[U8], v: U32) {
-	out.Push((v & 0xFF as U32) as U8)
-	out.Push((v >> 8 & 0xFF as U32) as U8)
-	out.Push((v >> 16 & 0xFF as U32) as U8)
-	out.Push((v >> 24 & 0xFF as U32) as U8)
+	out.Push((v & (0xFF as U32)) as U8)
+	out.Push(((v >> 8) & (0xFF as U32)) as U8)
+	out.Push(((v >> 16) & (0xFF as U32)) as U8)
+	out.Push(((v >> 24) & (0xFF as U32)) as U8)
 }
 
 fun MinimalContentTypes() -> String {
-	"<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/><Override PartName=\"/xl/sharedStrings.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml\"/><Override PartName=\"/xl/worksheets/sheet1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/></Types>"
+	#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>"#
 }
 
 fun MinimalRootRels() -> String {
-	"<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>"
+	#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#
 }
 
 fun MinimalWorkbookXml(sheetName: String) -> String {
-	"<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets><sheet name=\"" + sheetName + "\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>"
+	#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name=""# +
+		sheetName + #"" sheetId="1" r:id="rId1"/></sheets></workbook>"#
 }
 
 fun MinimalWorkbookRels() -> String {
-	"<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/><Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings\" Target=\"sharedStrings.xml\"/></Relationships>"
+	#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/></Relationships>"#
 }
 
 fun BuildMinimalXlsx(sharedXml: String, sheetXml: String) -> List[U8] ! XlsxError {
@@ -255,11 +281,11 @@ fun BuildMinimalXlsx(sharedXml: String, sheetXml: String) -> List[U8] ! XlsxErro
 }
 
 fun SparseSampleXlsxText() -> String {
-	"<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData><row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t xml:space=\"preserve\">Inline &amp; Text</t></is></c><c r=\"B1\" t=\"s\"><v>0</v></c><c r=\"C1\"><f>1+2</f><v>3</v></c><c r=\"D1\" t=\"b\"><v>1</v></c><c r=\"E1\"><v>42.5</v></c><c r=\"F1\" t=\"str\"><v>formula result text</v></c></row><row r=\"2\"><c><v>7</v></c><c r=\"C2\" t=\"s\"><v>1</v></c></row></sheetData></worksheet>"
+	#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t xml:space="preserve">Inline &amp; Text</t></is></c><c r="B1" t="s"><v>0</v></c><c r="C1"><f>1+2</f><v>3</v></c><c r="D1" t="b"><v>1</v></c><c r="E1"><v>42.5</v></c><c r="F1" t="str"><v>formula result text</v></c></row><row r="2"><c><v>7</v></c><c r="C2" t="s"><v>1</v></c></row></sheetData></worksheet>"#
 }
 
 fun SparseSharedStringsXml() -> String {
-	"<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><sst xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" count=\"2\" uniqueCount=\"2\"><si><r><t>hel</t></r><r><t>lo</t></r><rPh sb=\"0\" eb=\"1\"><t>ignored</t></rPh></si><si><t>shared &amp; two</t></si></sst>"
+	#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="2" uniqueCount="2"><si><r><t>hel</t></r><r><t>lo</t></r><rPh sb="0" eb="1"><t>ignored</t></rPh></si><si><t>shared &amp; two</t></si></sst>"#
 }
 
 fun MixedNum(row: I64, col: I64, variant: I64) -> F64 {
@@ -272,18 +298,30 @@ fun MixedNum(row: I64, col: I64, variant: I64) -> F64 {
 }
 
 fun MixedCell(row: I64, col: I64, variant: I64) -> CellValue {
-	if col == 1 { return .Str("row-" + row.ToString() + " 中文") }
-	if col == 2 { return .Str("shared-" + ((row + variant) % 100).ToString()) }
-	if col == 3 || col == 4 || col == 6 { return .Num(MixedNum(row, col, variant)) }
-	if col == 5 { return .Bool((row + variant) % 2 == 0) }
-	if col == 7 { return .Bool((row + col + variant) % 3 == 0) }
+	if col == 1 {
+		return .Str("row-" + row.ToString() + " 中文")
+	}
+	if col == 2 {
+		return .Str("shared-" + ((row + variant) % 100).ToString())
+	}
+	if col == 3 || col == 4 || col == 6 {
+		return .Num(MixedNum(row, col, variant))
+	}
+	if col == 5 {
+		return .Bool((row + variant) % 2 == 0)
+	}
+	if col == 7 {
+		return .Bool((row + col + variant) % 3 == 0)
+	}
 	if col == 8 {
 		return .Formula("SUM(A" + row.ToString() + ":B" + row.ToString() + ")")
 	}
 	if col == 9 {
-		return .Str("x & <ok> \"q\" 's' " + ((row + variant) % 20).ToString())
+		return .Str(#"x & <ok> "q" 's' "# + ((row + variant) % 20).ToString())
 	}
-	if col == 10 { return .Num(-(row as F64) / 4.0) }
+	if col == 10 {
+		return .Num(-(row as F64) / 4.0)
+	}
 	.Str("c" + col.ToString() + "-r" + row.ToString())
 }
 
@@ -303,10 +341,16 @@ fun BuildMixedWorkbook(rows: I64, cols: I64, variant: I64) -> Workbook ! XlsxErr
 }
 
 fun VerifyMixedWorkbook(wb: Workbook, rows: I64, cols: I64, variant: I64) -> Bool {
-	if wb.sheets.Len() != 1 { return false }
+	if wb.sheets.Len() != 1 {
+		return false
+	}
 	let sheet = wb.sheets[0]
-	if sheet.name != "Data" { return false }
-	if sheet.CellCount() != rows * cols { return false }
+	if sheet.name != "Data" {
+		return false
+	}
+	if sheet.CellCount() != rows * cols {
+		return false
+	}
 	var r: I64 = 1
 	for r <= rows {
 		var c: I64 = 1
@@ -332,7 +376,9 @@ fun VerifyMixedWorkbook(wb: Workbook, rows: I64, cols: I64, variant: I64) -> Boo
 				}
 				.Empty => false
 			}
-			if !ok { return false }
+			if !ok {
+				return false
+			}
 			c += 1
 		}
 		r += 1

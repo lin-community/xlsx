@@ -59,7 +59,7 @@ fun TestStressConcurrentReadsSameBytes(t: ^testing.Test) {
 	let bytes = ExpectXlsxOk(t, Write(wb), "write concurrent sample workbook")
 	t.Equal(bytes.Len() > 400, true, "sample archive non-trivial")
 
-	var tasks: List[Task[Bool]] = []
+	let tasks: List[Task[Bool]] = []
 	var w: I64 = 0
 	for w < 4 {
 		tasks.Push(spawn StressWorkerRead(bytes, w, 4))
