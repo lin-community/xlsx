@@ -36,11 +36,11 @@ fun ZipStringToBytes(s: String) -> List[U8] {
 	out
 }
 
-fun ZipReadU16LE(data: List[U8], off: I64) -> U16 {
+fun ZipReadU16LE(data: Slice[U8], off: I64) -> U16 {
 	(data[off] as U16) | ((data[off + 1] as U16) << 8)
 }
 
-fun ZipReadU32LE(data: List[U8], off: I64) -> U32 {
+fun ZipReadU32LE(data: Slice[U8], off: I64) -> U32 {
 	(data[off] as U32) | ((data[off + 1] as U32) << 8) | ((data[off + 2] as U32) << 16) | ((data[off + 3] as U32) << 24)
 }
 
@@ -56,14 +56,14 @@ fun ZipWriteU32LE(out: List[U8], v: U32) {
 	out.Push(((v >> 24) & (0xFF as U32)) as U8)
 }
 
-fun ZipSliceString(data: List[U8], off: I64, len: I64) -> String {
+fun ZipSliceString(data: Slice[U8], off: I64, len: I64) -> String {
 	if len <= 0 {
 		return ""
 	}
 	String.FromBytes(data[off..off + len])
 }
 
-fun ZipSliceBytes(data: List[U8], off: I64, len: I64) -> List[U8] {
+fun ZipSliceBytes(data: Slice[U8], off: I64, len: I64) -> List[U8] {
 	if len <= 0 {
 		return []
 	}
@@ -145,12 +145,12 @@ struct ZipEntry {
 }
 
 struct ZipArchive {
-	data: List[U8]
+	data: Slice[U8]
 	entries: List[ZipEntry]
 	cdOffset: I64
 }
 
-fun FindZipEocd(data: List[U8]) -> I64 ! XlsxError {
+fun FindZipEocd(data: Slice[U8]) -> I64 ! XlsxError {
 	let n = data.Len()
 	if n < 22 {
 		return .Err(ZipErr("archive too small for EOCD record"))
@@ -174,6 +174,10 @@ fun FindZipEocd(data: List[U8]) -> I64 ! XlsxError {
 
 def ZipArchive {
 	fun Open(data: List[U8]) -> ZipArchive ! XlsxError {
+		ZipArchive.OpenSlice(data.AsSlice())
+	}
+
+	fun OpenSlice(data: Slice[U8]) -> ZipArchive ! XlsxError {
 		let eocdOff = try FindZipEocd(data)
 		if ZipReadU16LE(data, eocdOff + 4) != 0 as U16 || ZipReadU16LE(data, eocdOff + 6) != 0 as U16 {
 			return .Err(ZipErr("multi-disk ZIP archives are not supported"))
@@ -380,7 +384,14 @@ fun ValidateZipU32(value: I64, label: String) -> Unit ! XlsxError {
 
 def ZipWriter {
 	fun New() -> ZipWriter {
-		ZipWriter{ buf: []; entries: [] }
+		ZipWriter{
+			buf: List[U8].WithCapacity(32768)
+			entries: List[ZipEntry].WithCapacity(16)
+		}
+	}
+
+	fun NewInto(dst: List[U8]) -> ZipWriter {
+		ZipWriter{ buf: dst; entries: List[ZipEntry].WithCapacity(16) }
 	}
 
 	fun AddBytes(var self, name: String, data: List[U8], method: U16) -> Unit ! XlsxError {
@@ -448,7 +459,7 @@ def ZipWriter {
 		self.AddBytes(name, ZipStringToBytes(text), method)
 	}
 
-	fun Finish(self) -> List[U8] ! XlsxError {
+	fun AppendCentralDirAndEocd(self, out: List[U8], baseOffset: I64) -> Unit ! XlsxError {
 		if self.entries.Len() > 65535 {
 			return .Err(ZipLimit("entry count exceeds 16-bit ZIP limit"))
 		}
@@ -462,13 +473,12 @@ def ZipWriter {
 			extra += step
 			k += 1
 		}
-		if self.buf.Len() > ZIP_I64_MAX - extra {
+		if out.Len() > ZIP_I64_MAX - extra {
 			return .Err(ZipLimit("archive output size overflow"))
 		}
-		let out = List[U8].WithCapacity(self.buf.Len() + extra)
-		out.AppendAll(self.buf)
+		out.Reserve(extra)
 
-		let cdOffsetI64 = out.Len()
+		let cdOffsetI64 = out.Len() - baseOffset
 		try ValidateZipU32(cdOffsetI64, "central directory offset")
 		var i: I64 = 0
 		for i < self.entries.Len() {
@@ -478,6 +488,7 @@ def ZipWriter {
 			} else {
 				ZIP_VER_STORE
 			}
+			let relOff = e.localHeaderOffset as I64 - baseOffset
 			ZipWriteU32LE(out, ZIP_SIG_CENTRAL_DIR)
 			ZipWriteU16LE(out, ZIP_VER_MADE_BY)
 			ZipWriteU16LE(out, ver)
@@ -491,11 +502,11 @@ def ZipWriter {
 			ZipWriteU32LE(out, 0 as U32)
 			ZipWriteU32LE(out, 0 as U32)
 			ZipWriteU32LE(out, e.externalAttr)
-			ZipWriteU32LE(out, e.localHeaderOffset)
+			ZipWriteU32LE(out, relOff as U32)
 			out.AppendSlice(e.name.Bytes())
 			i += 1
 		}
-		let cdSizeI64 = out.Len() - cdOffsetI64
+		let cdSizeI64 = out.Len() - baseOffset - cdOffsetI64
 		try ValidateZipU32(cdSizeI64, "central directory size")
 		let count = self.entries.Len() as U16
 		ZipWriteU32LE(out, ZIP_SIG_EOCD)
@@ -505,6 +516,16 @@ def ZipWriter {
 		ZipWriteU32LE(out, cdSizeI64 as U32)
 		ZipWriteU32LE(out, cdOffsetI64 as U32)
 		ZipWriteU16LE(out, 0 as U16)
-		.Ok(out)
+		.Ok(.())
+	}
+
+	fun Finish(self) -> List[U8] ! XlsxError {
+		try self.AppendCentralDirAndEocd(self.buf, 0)
+		.Ok(self.buf)
+	}
+
+	fun FinishInto(self, baseOffset: I64) -> I64 ! XlsxError {
+		try self.AppendCentralDirAndEocd(self.buf, baseOffset)
+		.Ok(self.buf.Len() - baseOffset)
 	}
 }

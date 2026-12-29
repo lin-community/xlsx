@@ -9,6 +9,7 @@ pub struct StreamWriter {
 	limits: XlsxLimits
 	zip: ZipWriter
 	styles: List[CellStyle]
+	emptyStyles: List[I64] = []
 	sheetNames: List[String]
 	activeSheetOpen: Bool
 	activeSheetXml: StringBuilder
@@ -31,6 +32,7 @@ def StreamWriter {
 			limits: limits
 			zip: ZipWriter.New()
 			styles: []
+			emptyStyles: []
 			sheetNames: []
 			activeSheetOpen: false
 			activeSheetXml: StringBuilder.WithCapacity(0)
@@ -85,8 +87,7 @@ def StreamWriter {
 
 	/// Streams one row (`rowNum` strictly increasing `1..MAX_ROW`) with default cell styles (`0`).
 	pub fun WriteRow(var self, rowNum: I64, values: List[CellValue]) -> Unit ! XlsxError {
-		let emptyStyles: List[I64] = []
-		self.WriteStyledRow(rowNum, values, emptyStyles)
+		self.WriteStyledRow(rowNum, values, self.emptyStyles)
 	}
 
 	/// Streams one row (`rowNum` strictly increasing) with per-column registered style IDs.
@@ -104,11 +105,13 @@ def StreamWriter {
 		sb.Append("<row r=\"")
 		sb.AppendI64(rowNum)
 		sb.Append("\">")
+		let styleCount = self.styles.Len()
+		let styleIdLen = styleIds.Len()
 		var c: I64 = 0
 		for c < values.Len() {
 			let col = c + 1
-			let sid = if c < styleIds.Len() { styleIds[c] } else { 0 }
-			if sid < 0 || sid > self.styles.Len() {
+			let sid = if c < styleIdLen { styleIds[c] } else { 0 }
+			if sid < 0 || sid > styleCount {
 				return .Err(XlsxError.New(.InvalidFormat, "styleId out of range"))
 			}
 			let val = values[c]
@@ -124,9 +127,7 @@ def StreamWriter {
 					} else {
 						rawStr
 					}
-					let esc = try EscapeTextChecked(s, "inline string")
-					sb.Append("<c r=\"")
-					AppendCellRef(sb, rowNum, col)
+					AppendCellOpen(sb, rowNum, col)
 					if sid > 0 {
 						sb.Append(#"" s=""#)
 						sb.AppendI64(sid)
@@ -136,7 +137,7 @@ def StreamWriter {
 						sb.Append(#" xml:space="preserve""#)
 					}
 					sb.Append(">")
-					sb.Append(esc)
+					try AppendXmlTextEscapedChecked(sb, s, "inline string")
 					sb.Append("</t></is></c>")
 				}
 				.Num(v) => {
@@ -147,8 +148,7 @@ def StreamWriter {
 					if !math.IsFinite(v) {
 						return .Err(XlsxError.New(.InvalidNumber, "non-finite numeric cell"))
 					}
-					sb.Append("<c r=\"")
-					AppendCellRef(sb, rowNum, col)
+					AppendCellOpen(sb, rowNum, col)
 					if sid > 0 {
 						sb.Append(#"" s=""#)
 						sb.AppendI64(sid)
@@ -162,8 +162,7 @@ def StreamWriter {
 					if self.totalCells > self.limits.maxCells {
 						return .Err(XlsxError.New(.LimitExceeded, "cell count exceeds limit"))
 					}
-					sb.Append("<c r=\"")
-					AppendCellRef(sb, rowNum, col)
+					AppendCellOpen(sb, rowNum, col)
 					if sid > 0 {
 						sb.Append(#"" s=""#)
 						sb.AppendI64(sid)
@@ -179,15 +178,13 @@ def StreamWriter {
 					if self.totalCells > self.limits.maxCells {
 						return .Err(XlsxError.New(.LimitExceeded, "cell count exceeds limit"))
 					}
-					let esc = try EscapeTextChecked(f, "formula")
-					sb.Append("<c r=\"")
-					AppendCellRef(sb, rowNum, col)
+					AppendCellOpen(sb, rowNum, col)
 					if sid > 0 {
 						sb.Append(#"" s=""#)
 						sb.AppendI64(sid)
 					}
 					sb.Append("\"><f>")
-					sb.Append(esc)
+					try AppendXmlTextEscapedChecked(sb, f, "formula")
 					sb.Append("</f></c>")
 				}
 			}

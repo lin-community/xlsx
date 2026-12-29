@@ -26,15 +26,25 @@ fun ReadEntryBytes(archive: ZipArchive, name: String, limits: XlsxLimits, budget
 
 /// Reads `.xlsx` bytes into a `Workbook` using default `XlsxLimits`.
 pub fun Read(data: List[U8]) -> Workbook ! XlsxError {
-	ReadWithLimits(data, XlsxLimits.Default())
+	ReadSliceWithLimits(data.AsSlice(), XlsxLimits.Default())
+}
+
+/// Reads an `.xlsx` byte slice into a `Workbook` using default `XlsxLimits`.
+pub fun ReadSlice(data: Slice[U8]) -> Workbook ! XlsxError {
+	ReadSliceWithLimits(data, XlsxLimits.Default())
 }
 
 /// Reads `.xlsx` bytes into a `Workbook` enforcing explicit ZIP/XML/cell/sheet `limits`.
 pub fun ReadWithLimits(data: List[U8], limits: XlsxLimits) -> Workbook ! XlsxError {
+	ReadSliceWithLimits(data.AsSlice(), limits)
+}
+
+/// Reads an `.xlsx` byte slice into a `Workbook` enforcing explicit ZIP/XML/cell/sheet `limits`.
+pub fun ReadSliceWithLimits(data: Slice[U8], limits: XlsxLimits) -> Workbook ! XlsxError {
 	if !limits.IsValid() {
 		return .Err(XlsxError.New(.InvalidFormat, "limits must be non-negative"))
 	}
-	let archive = try ZipArchive.Open(data)
+	let archive = try ZipArchive.OpenSlice(data)
 	try archive.ValidateLimits(limits)
 	let budget: List[I64] = [0]
 
@@ -77,8 +87,7 @@ pub fun ReadWithLimits(data: List[U8], limits: XlsxLimits) -> Workbook ! XlsxErr
 	}
 	if hasShared {
 		let ssBytes = try ReadEntryBytes(archive, sharedPath, limits, budget)
-		let ssDoc = try ParseXmlBytes(ssBytes, limits, "xl/sharedStrings.xml")
-		sharedList = try ParseSharedStringsXml(ssDoc)
+		sharedList = try ParseSharedStringsBytes(ssBytes, limits)
 	}
 
 	let wbOut = Workbook.New()
@@ -101,8 +110,7 @@ pub fun ReadWithLimits(data: List[U8], limits: XlsxLimits) -> Workbook ! XlsxErr
 		}
 		let path = try ResolveTarget("xl", target)
 		let sheetBytes = try ReadEntryBytes(archive, path, limits, budget)
-		let sheetDoc = try ParseXmlBytes(sheetBytes, limits, path)
-		let sheet = try ParseSheetXml(sheetDoc, ref.name, limits, cellCounter, sharedList)
+		let sheet = try ParseSheetBytes(sheetBytes, ref.name, path, limits, cellCounter, sharedList)
 		wbOut.sheets.Push(sheet)
 		i += 1
 	}

@@ -12,13 +12,6 @@ fun WriteMapXmlError(e: xml.XmlError, label: String) -> XlsxError {
 	}
 }
 
-fun EscapeTextChecked(s: String, label: String) -> String ! XlsxError {
-	match xml.EscapeText(s) {
-		.Ok(v) => .Ok(v)
-		.Err(e) => .Err(WriteMapXmlError(e, label))
-	}
-}
-
 fun EscapeAttrChecked(s: String, label: String) -> String ! XlsxError {
 	match xml.EscapeAttributeValue(s) {
 		.Ok(v) => .Ok(v)
@@ -141,13 +134,12 @@ fun BuildSharedStringsXml(shared: List[String], stringRefs: I64) -> String ! Xls
 	var i: I64 = 0
 	for i < shared.Len() {
 		let s = shared[i]
-		let esc = try EscapeTextChecked(s, "shared string")
 		sb.Append("<si><t")
 		if PreserveSpace(s) {
 			sb.Append(#" xml:space="preserve""#)
 		}
 		sb.Append(">")
-		sb.Append(esc)
+		try AppendXmlTextEscapedChecked(sb, s, "shared string")
 		sb.Append("</t></si>")
 		i += 1
 	}
@@ -164,8 +156,43 @@ pub fun Write(wb: Workbook) -> List[U8] ! XlsxError {
 	WriteWithLimits(wb, XlsxLimits.Default())
 }
 
+/// Appends `.xlsx` bytes for `wb` directly into `dst` using default `XlsxLimits`, returning bytes appended.
+pub fun WriteInto(wb: Workbook, dst: List[U8]) -> I64 ! XlsxError {
+	WriteWithLimitsInto(wb, XlsxLimits.Default(), dst)
+}
+
+/// Appends `.xlsx` bytes for `wb` directly into `dst` enforcing explicit `limits`, returning bytes appended.
+/// Leaves `dst` unchanged on error.
+pub fun WriteWithLimitsInto(wb: Workbook, limits: XlsxLimits, dst: List[U8]) -> I64 ! XlsxError {
+	let startLen = dst.Len()
+	var w = ZipWriter.NewInto(dst)
+	match WriteWorkbookToZip(wb, limits, var w) {
+		.Ok(_) => match w.FinishInto(startLen) {
+			.Ok(written) => .Ok(written)
+			.Err(e) => {
+				for dst.Len() > startLen {
+					_ = dst.Pop()
+				}
+				.Err(e)
+			}
+		}
+		.Err(e) => {
+			for dst.Len() > startLen {
+				_ = dst.Pop()
+			}
+			.Err(e)
+		}
+	}
+}
+
 /// Writes `wb` to `.xlsx` bytes enforcing explicit `limits` (sheets, cells, XML values).
 pub fun WriteWithLimits(wb: Workbook, limits: XlsxLimits) -> List[U8] ! XlsxError {
+	var w = ZipWriter.New()
+	try WriteWorkbookToZip(wb, limits, var w)
+	w.Finish()
+}
+
+fun WriteWorkbookToZip(wb: Workbook, limits: XlsxLimits, var w: ZipWriter) -> Unit ! XlsxError {
 	if !limits.IsValid() {
 		return .Err(XlsxError.New(.InvalidFormat, "limits must be non-negative"))
 	}
@@ -180,9 +207,9 @@ pub fun WriteWithLimits(wb: Workbook, limits: XlsxLimits) -> List[U8] ! XlsxErro
 		))
 	}
 
-	let sharedMap: Map[String, I64] = [:]
-	let shared: List[String] = []
-	let sheetXmls = List[String].WithCapacity(sheetCount)
+	let sharedMap = Map[String, I64].WithCapacity(512)
+	let shared = List[String].WithCapacity(512)
+	let denseCols = List[CellValue].WithCapacity(64)
 	var totalCells: I64 = 0
 	var stringRefs: I64 = 0
 	var si: I64 = 0
@@ -191,7 +218,8 @@ pub fun WriteWithLimits(wb: Workbook, limits: XlsxLimits) -> List[U8] ! XlsxErro
 		if sheet.name.Len() == 0 {
 			return .Err(XlsxError.New(.InvalidFormat, "sheet name must not be empty"))
 		}
-		let sb = StringBuilder.WithCapacity(sheet.CellCount() * 32 + 256)
+		let hasStyles = sheet.cellStyles.Len() > 0
+		let sb = StringBuilder.WithCapacity(sheet.CellCount() * 36 + 256)
 		sb.Append(#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#)
 		sb.Append(#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">"#)
 		try AppendSheetColsXml(sb, sheet.colWidths)
@@ -206,117 +234,238 @@ pub fun WriteWithLimits(wb: Workbook, limits: XlsxLimits) -> List[U8] ! XlsxErro
 			}
 			match sheet.rows.Get(row) {
 				.Some(cols) => {
-					let colKeys = cols.Keys()
-					colKeys.Sort()
+					let nCols = cols.Len()
+					var useDense = false
+					if nCols > 0 && nCols <= 64 {
+						denseCols.Clear()
+						var dc: I64 = 1
+						useDense = true
+						for dc <= nCols {
+							match cols.Get(dc) {
+								.Some(v) => denseCols.Push(v)
+								.None => {
+									useDense = false
+									break
+								}
+							}
+							dc += 1
+						}
+					}
 					sb.Append("<row r=\"")
 					sb.AppendI64(row)
 					sb.Append("\">")
-					var ci: I64 = 0
-					for ci < colKeys.Len() {
-						let col = colKeys[ci]
-						if col < 1 || col > MAX_COL {
-							return .Err(XlsxError.New(.InvalidCellRef, "column out of range: " + col.ToString()))
-						}
-						let value = match cols.Get(col) {
-							.Some(v) => v
-							.None => .Empty
-						}
-						let sid = sheet.StyleAt(row, col)
-						match value {
-							.Empty => {}
-							.Str(s) => {
-								totalCells += 1
-								if totalCells > limits.maxCells {
-									return .Err(XlsxError.New(
-										.LimitExceeded,
-										"cell count exceeds limit " + limits.maxCells.ToString(),
-									))
+					if useDense {
+						var ci: I64 = 0
+						for ci < nCols {
+							let col = ci + 1
+							let value = denseCols[ci]
+							let sid = if hasStyles {
+								sheet.StyleAt(row, col)
+							} else {
+								0
+							}
+							match value {
+								.Empty => {}
+								.Str(s) => {
+									totalCells += 1
+									if totalCells > limits.maxCells {
+										return .Err(XlsxError.New(
+											.LimitExceeded,
+											"cell count exceeds limit " + limits.maxCells.ToString(),
+										))
+									}
+									let idx = match sharedMap.Get(s) {
+										.Some(v) => v
+										.None => {
+											let nextIdx = shared.Len()
+											sharedMap.Set(s, nextIdx)
+											shared.Push(s)
+											nextIdx
+										}
+									}
+									stringRefs += 1
+									AppendCellOpen(sb, row, col)
+									if sid > 0 {
+										sb.Append(#"" s=""#)
+										sb.AppendI64(sid)
+									}
+									sb.Append(#"" t="s"><v>"#)
+									sb.AppendI64(idx)
+									sb.Append("</v></c>")
 								}
-								let idx = match sharedMap.Get(s) {
-									.Some(v) => v
-									.None => {
-										let nextIdx = shared.Len()
-										sharedMap.Set(s, nextIdx)
-										shared.Push(s)
-										nextIdx
+								.Num(v) => {
+									totalCells += 1
+									if totalCells > limits.maxCells {
+										return .Err(XlsxError.New(
+											.LimitExceeded,
+											"cell count exceeds limit " + limits.maxCells.ToString(),
+										))
+									}
+									if !math.IsFinite(v) {
+										return .Err(XlsxError.New(
+											.InvalidNumber,
+											"non-finite numeric cell at row " + row.ToString() +
+												", col " + col.ToString(),
+										))
+									}
+									AppendCellOpen(sb, row, col)
+									if sid > 0 {
+										sb.Append(#"" s=""#)
+										sb.AppendI64(sid)
+									}
+									sb.Append("\"><v>")
+									sb.AppendF64(v)
+									sb.Append("</v></c>")
+								}
+								.Bool(b) => {
+									totalCells += 1
+									if totalCells > limits.maxCells {
+										return .Err(XlsxError.New(
+											.LimitExceeded,
+											"cell count exceeds limit " + limits.maxCells.ToString(),
+										))
+									}
+									AppendCellOpen(sb, row, col)
+									if sid > 0 {
+										sb.Append(#"" s=""#)
+										sb.AppendI64(sid)
+									}
+									if b {
+										sb.Append(#"" t="b"><v>1</v></c>"#)
+									} else {
+										sb.Append(#"" t="b"><v>0</v></c>"#)
 									}
 								}
-								stringRefs += 1
-								sb.Append("<c r=\"")
-								AppendCellRef(sb, row, col)
-								if sid > 0 {
-									sb.Append(#"" s=""#)
-									sb.AppendI64(sid)
-								}
-								sb.Append(#"" t="s"><v>"#)
-								sb.AppendI64(idx)
-								sb.Append("</v></c>")
-							}
-							.Num(v) => {
-								totalCells += 1
-								if totalCells > limits.maxCells {
-									return .Err(XlsxError.New(
-										.LimitExceeded,
-										"cell count exceeds limit " + limits.maxCells.ToString(),
-									))
-								}
-								if !math.IsFinite(v) {
-									return .Err(XlsxError.New(
-										.InvalidNumber,
-										"non-finite numeric cell at row " + row.ToString() + ", col " + col.ToString(),
-									))
-								}
-								sb.Append("<c r=\"")
-								AppendCellRef(sb, row, col)
-								if sid > 0 {
-									sb.Append(#"" s=""#)
-									sb.AppendI64(sid)
-								}
-								sb.Append("\"><v>")
-								sb.AppendF64(v)
-								sb.Append("</v></c>")
-							}
-							.Bool(b) => {
-								totalCells += 1
-								if totalCells > limits.maxCells {
-									return .Err(XlsxError.New(
-										.LimitExceeded,
-										"cell count exceeds limit " + limits.maxCells.ToString(),
-									))
-								}
-								sb.Append("<c r=\"")
-								AppendCellRef(sb, row, col)
-								if sid > 0 {
-									sb.Append(#"" s=""#)
-									sb.AppendI64(sid)
-								}
-								if b {
-									sb.Append(#"" t="b"><v>1</v></c>"#)
-								} else {
-									sb.Append(#"" t="b"><v>0</v></c>"#)
+								.Formula(f) => {
+									totalCells += 1
+									if totalCells > limits.maxCells {
+										return .Err(XlsxError.New(
+											.LimitExceeded,
+											"cell count exceeds limit " + limits.maxCells.ToString(),
+										))
+									}
+									AppendCellOpen(sb, row, col)
+									if sid > 0 {
+										sb.Append(#"" s=""#)
+										sb.AppendI64(sid)
+									}
+									sb.Append("\"><f>")
+									try AppendXmlTextEscapedChecked(sb, f, "formula")
+									sb.Append("</f></c>")
 								}
 							}
-							.Formula(f) => {
-								totalCells += 1
-								if totalCells > limits.maxCells {
-									return .Err(XlsxError.New(
-										.LimitExceeded,
-										"cell count exceeds limit " + limits.maxCells.ToString(),
-									))
-								}
-								let esc = try EscapeTextChecked(f, "formula")
-								sb.Append("<c r=\"")
-								AppendCellRef(sb, row, col)
-								if sid > 0 {
-									sb.Append(#"" s=""#)
-									sb.AppendI64(sid)
-								}
-								sb.Append("\"><f>")
-								sb.Append(esc)
-								sb.Append("</f></c>")
-							}
+							ci += 1
 						}
-						ci += 1
+					} else {
+						let colKeys = cols.Keys()
+						colKeys.Sort()
+						var ci: I64 = 0
+						for ci < colKeys.Len() {
+							let col = colKeys[ci]
+							if col < 1 || col > MAX_COL {
+								return .Err(XlsxError.New(.InvalidCellRef, "column out of range: " + col.ToString()))
+							}
+							let value = match cols.Get(col) {
+								.Some(v) => v
+								.None => .Empty
+							}
+							let sid = if hasStyles {
+								sheet.StyleAt(row, col)
+							} else {
+								0
+							}
+							match value {
+								.Empty => {}
+								.Str(s) => {
+									totalCells += 1
+									if totalCells > limits.maxCells {
+										return .Err(XlsxError.New(
+											.LimitExceeded,
+											"cell count exceeds limit " + limits.maxCells.ToString(),
+										))
+									}
+									let idx = match sharedMap.Get(s) {
+										.Some(v) => v
+										.None => {
+											let nextIdx = shared.Len()
+											sharedMap.Set(s, nextIdx)
+											shared.Push(s)
+											nextIdx
+										}
+									}
+									stringRefs += 1
+									AppendCellOpen(sb, row, col)
+									if sid > 0 {
+										sb.Append(#"" s=""#)
+										sb.AppendI64(sid)
+									}
+									sb.Append(#"" t="s"><v>"#)
+									sb.AppendI64(idx)
+									sb.Append("</v></c>")
+								}
+								.Num(v) => {
+									totalCells += 1
+									if totalCells > limits.maxCells {
+										return .Err(XlsxError.New(
+											.LimitExceeded,
+											"cell count exceeds limit " + limits.maxCells.ToString(),
+										))
+									}
+									if !math.IsFinite(v) {
+										return .Err(XlsxError.New(
+											.InvalidNumber,
+											"non-finite numeric cell at row " + row.ToString() +
+												", col " + col.ToString(),
+										))
+									}
+									AppendCellOpen(sb, row, col)
+									if sid > 0 {
+										sb.Append(#"" s=""#)
+										sb.AppendI64(sid)
+									}
+									sb.Append("\"><v>")
+									sb.AppendF64(v)
+									sb.Append("</v></c>")
+								}
+								.Bool(b) => {
+									totalCells += 1
+									if totalCells > limits.maxCells {
+										return .Err(XlsxError.New(
+											.LimitExceeded,
+											"cell count exceeds limit " + limits.maxCells.ToString(),
+										))
+									}
+									AppendCellOpen(sb, row, col)
+									if sid > 0 {
+										sb.Append(#"" s=""#)
+										sb.AppendI64(sid)
+									}
+									if b {
+										sb.Append(#"" t="b"><v>1</v></c>"#)
+									} else {
+										sb.Append(#"" t="b"><v>0</v></c>"#)
+									}
+								}
+								.Formula(f) => {
+									totalCells += 1
+									if totalCells > limits.maxCells {
+										return .Err(XlsxError.New(
+											.LimitExceeded,
+											"cell count exceeds limit " + limits.maxCells.ToString(),
+										))
+									}
+									AppendCellOpen(sb, row, col)
+									if sid > 0 {
+										sb.Append(#"" s=""#)
+										sb.AppendI64(sid)
+									}
+									sb.Append("\"><f>")
+									try AppendXmlTextEscapedChecked(sb, f, "formula")
+									sb.Append("</f></c>")
+								}
+							}
+							ci += 1
+						}
 					}
 					sb.Append("</row>")
 				}
@@ -327,7 +476,7 @@ pub fun WriteWithLimits(wb: Workbook, limits: XlsxLimits) -> List[U8] ! XlsxErro
 		sb.Append("</sheetData>")
 		try AppendSheetMergesXml(sb, sheet.merges)
 		sb.Append("</worksheet>")
-		sheetXmls.Push(sb.Build())
+		try AddEntry(var w, SheetEntryPath(si), sb.Build())
 		si += 1
 	}
 
@@ -338,18 +487,11 @@ pub fun WriteWithLimits(wb: Workbook, limits: XlsxLimits) -> List[U8] ! XlsxErro
 	let stylesXml = try BuildStylesXml(wb.styles)
 	let sharedXml = try BuildSharedStringsXml(shared, stringRefs)
 
-	var w = ZipWriter.New()
 	try AddEntry(var w, "[Content_Types].xml", contentTypes)
 	try AddEntry(var w, "_rels/.rels", rootRels)
 	try AddEntry(var w, "xl/workbook.xml", workbookXml)
 	try AddEntry(var w, "xl/_rels/workbook.xml.rels", workbookRels)
 	try AddEntry(var w, "xl/styles.xml", stylesXml)
 	try AddEntry(var w, "xl/sharedStrings.xml", sharedXml)
-	si = 0
-	for si < sheetCount {
-		try AddEntry(var w, SheetEntryPath(si), sheetXmls[si])
-		si += 1
-	}
-
-	w.Finish()
+	.Ok(.())
 }

@@ -11,7 +11,7 @@
 ### 环境要求
 
 - **Lin**：`>= 0.22.0`
-- **依赖**：`"lin-community/gzip" = ">=0.3.0"`、`"lin-community/xml" = ">=0.1.0"`
+- **依赖**：`"lin-community/gzip" = ">=0.3.3"`、`"lin-community/xml" = ">=0.1.5"`
 
 ### 特性
 
@@ -25,20 +25,20 @@
 - **Excel A1 坐标**：`CellRef { row, col }` 采用 1-based；`ParseCellRef` / `FormatCellRef` 支持 `A1`、`Z1`、`AA1`、`XFD1048576`，并拒绝 `1048577` / `XFE1`、小写字母、前导零行号与越界坐标。
 - **有界解压与 XXE 绝对拦截**：内置 `src/zip_io.lin` 校验 EOCD/CD/LFH 一致性、CRC-32 与安全条目名，拒绝加密与符号链接条目，并通过 `gzip.DeflateDecompressWithLimit` 同时强制 `maxEntryBytes`（32 MiB）与累计 `maxTotalBytes`（64 MiB）预算；`xml` 彻底禁用 DTD/`<!ENTITY>`，恶意 `sharedStrings.xml` 返回 `.UnsupportedEntity`。
 - **结构化错误**：`XlsxError { kind: XlsxErrorKind; message: String }`，`ToString()` 固定以 `"xlsx: "` 开头，不返回裸 `! String`。
-- **纯 Lin、零 `unsafe`**：无全局可变缓存、无 FFI；内置 `src/zip_io.lin` 复用已入索引的纯 Lin 包 `lin-community/gzip`（`>=0.2.4`）与 `lin-community/xml`（`>=0.1.0`）。
+- **纯 Lin、零 `unsafe`**：无全局可变缓存、无 FFI；内置 `src/zip_io.lin` 复用已入索引的纯 Lin 包 `lin-community/gzip`（`>=0.3.3`）与 `lin-community/xml`（`>=0.1.5`）。
 
 ### 安装
 
 ```toml
 [dependencies]
-"lin-community/xlsx" = "0.1.3"
+"lin-community/xlsx" = "0.1.5"
 ```
 
 ```bash
 lin fetch
 ```
 
-本包在 `lin.toml` 中声明的纯 Lin 直接依赖为 `"lin-community/gzip" = ">=0.3.0"` 与 `"lin-community/xml" = ">=0.1.0"`（已在 `lin.lock` 中锁定官方索引版本）。
+本包在 `lin.toml` 中声明的纯 Lin 直接依赖为 `"lin-community/gzip" = ">=0.3.3"` 与 `"lin-community/xml" = ">=0.1.5"`（已在 `lin.lock` 中锁定官方索引版本）。
 
 ### 快速开始
 
@@ -83,10 +83,10 @@ pub fun Demo() {
 
 - `errors.lin`：`XlsxErrorKind`、`XlsxError`（`New`、`Kind`、带 `"xlsx: "` 前缀的 `ToString`）。
 - `types.lin`：`MAX_ROW = 1048576`、`MAX_COL = 16384`；`XlsxLimits { maxEntryBytes = 33554432, maxTotalBytes = 67108864, maxCells = 1000000, maxSheets = 256 }`（`Default`、`New`、`IsValid`）；`CellValue { Empty, Str, Num, Bool, Formula }`（`Eq`、`ToString`）；`CellRef`；`Sheet`（`New`、`Get`、`Has`、`Set`、`Delete`、`CellCount`、`RowCount`）；`Workbook`（`New`、`AddSheet`、`SheetIndex`、`SetCell`、`GetCell`、`CellCount`）。
-- `coord.lin`：`ParseCellRef`、`FormatCellRef`。
-- `reader.lin`：顶层 `Read(data)`、`ReadWithLimits(data, limits)`。
-- `writer.lin`：顶层 `Write(wb)`、`WriteWithLimits(wb, limits)`。
-- 内部辅助模块：`zip_io.lin`（内置有界 Store/Deflate ZIP 读写器，复用 `gzip.DeflateDecompressWithLimit`、`gzip.DeflateCompress` 与 `gzip.Crc32Bytes`）、`xlxml.lin`（DOM 遍历/XML 文本辅助）、`sheet_reader.lin`（sheet/sharedStrings/workbook/relationships 解析）。
+- `coord.lin`：`ParseCellRef`、`FormatCellRef`、`FormatCellRefInto(row, col, dst)`。
+- `reader.lin`：顶层 `Read(data)`、`ReadWithLimits(data, limits)`、`ReadSlice(data)`、`ReadSliceWithLimits(data, limits)`。
+- `writer.lin`：顶层 `Write(wb)`、`WriteWithLimits(wb, limits)`、`WriteInto(wb, dst)`、`WriteWithLimitsInto(wb, limits, dst)`。
+- 内部辅助模块：`zip_io.lin`（内置有界 Store/Deflate ZIP 读写器，复用 `gzip.DeflateDecompressWithLimit`、`gzip.DeflateCompress` 与 `gzip.Crc32Bytes`）、`xlxml.lin`（流式/DOM XML 辅助与零分配精确十进制解析）、`sheet_reader.lin`（基于 `xml.XmlSliceReader` 的零 DOM 流式 `sheet*.xml` 与 `sharedStrings.xml` 解析，以及 workbook/relationships 解析）。
 
 ### 安全说明
 
@@ -98,22 +98,24 @@ pub fun Demo() {
 
 ### 性能基线（Performance Baselines）
 
-最新流式写出参考基线（`aarch64-macos`）：`BenchStreamWriter1000Rows6Cols` `6.9 ms`（`2.3 MB`）。
+在 `aarch64-macos` 使用 **Lin `0.22.0-rc.1`**（`lin bench --opt speed --samples 5 --time 200ms`，100% 纯 Lin、零 `unsafe`、保留全部 ZIP/XML/XXE/预算校验）实测对比：
 
-历史 DOM 基线（于 2026-12-23 在隔离 **Lin 0.20.2**、`aarch64-macos` 上以 `lin bench . --samples 5 --time 200ms` 实测，不绕过任何校验）：
+| 基准 | `0.1.4` 基线 | `0.1.5` 优化后 | 加速比 | B/op（`0.1.4` -> `0.1.5`） | allocs/op（`0.1.4` -> `0.1.5`） |
+|---|---:|---:|---:|---:|---:|
+| `BenchRead1000Rows10Cols`（1,000×10 混合单元格） | 29.5 ms | **16.1 ms** | **1.83×** | 9.8 MB -> **2.7 MB**（-72%） | 57,075 -> **6,384**（-88.8%） |
+| `BenchReadSlice1000Rows10Cols`（零拷贝切片读取） | — | **16.1 ms** | — | **2.7 MB** | **6,384** |
+| `BenchWrite1000Rows10Cols`（1,000×10 混合单元格） | 14.9 ms | **11.8 ms** | **1.26×** | 4.0 MB -> **1.7 MB**（-57%） | 8,662 -> **316**（-96.4%） |
+| `BenchWriteInto1000Rows10Cols`（复用缓冲写出） | — | **12.6 ms** | — | **1.7 MB** | **313** |
+| `BenchStreamWriter1000Rows6Cols`（1,000×6 带样式行） | 6.9 ms | **5.1 ms** | **1.35×** | 2.5 MB -> **1.5 MB**（-40%） | 10,380 -> **4,318**（-58.4%） |
+| `BenchSharedStringsDedup`（500×10 单元格，16 词表项） | 6.5 ms | **5.4 ms** | **1.20×** | 2.1 MB -> **872.3 KB**（-59%） | 2,387 -> **305**（-87.2%） |
+| `BenchParseCellRef`（1,024 轮转坐标） | 32.5 ns | **31.2 ns** | **1.04×** | 0 B -> **0 B** | 0 -> **0** |
+| `BenchFormatCellRefInto`（零分配 A1 格式化） | — | **85.9 ns** | — | **0 B** | **0** |
 
-| 基准 | 中位数 | ± | B/op | allocs/op |
-|---|---:|---:|---:|---:|
-| `BenchRead1000Rows10Cols`（1,000×10 混合单元格） | 150.6 ms | 3.7% | 10.3 MB | 57,800 |
-| `BenchWrite1000Rows10Cols`（1,000×10 混合单元格） | 115.1 ms | 6.7% | 9.8 MB | 15,207 |
-| `BenchParseCellRef`（1,024 个轮转坐标） | 179.6 ns | 9.8% | 0 B | 0 |
-| `BenchSharedStringsDedup`（500×10 字符串单元格，16 个词表项） | 67.5 ms | 7.5% | 8.0 MB | 6,415 |
+如实的瓶颈说明（无基准特判、无绕过校验、零 `unsafe`）：
 
-如实的瓶颈分析（无基准特判、无绕过校验、无 `unsafe`）：
-
-- `BenchRead1000Rows10Cols`（参考目标 `< 15 ms`）在当前 `0.20.2` 环境**未达成**：实测约 151 ms。读取用 `lin-community/xml` 将工作表解析为 DOM，每节点字符串/元素分配占主导（约 350 KB 解压 XML 对应 `B/op ≈ 10 MB`）。`BenchWrite1000Rows10Cols` 同样包含纯 Lin RFC 1951 DEFLATE 打包与 sharedStrings/工作表 XML 构造。
-- Layer 3 压测写入并重读 **10,000 行 × 10 列（100,000 个混合单元格）** 并逐格精确校验；测试在本机约 3.45 s 完成（含工作簿构造与 10 万格全量校验），高于 1.5 s 参考目标，瓶颈同样是分配密集的 XML DOM 解析与纯 Lin DEFLATE。所有基准与生产调用均保留全部资源限制、路径校验、XML 校验与 CRC 校验。
-- `BenchParseCellRef` 零分配（`0 B/op`、`0 allocs/op`）；坐标格式化/解析使用直接字节运算。
+- `0.1.5` 将工作表与 `sharedStrings.xml` 的 DOM 解析替换为基于 `xml.XmlSliceReader`（`lin-community/xml >=0.1.5`）的零 DOM 流式解析，结合零分配 A1 坐标与 `<=15` 位精确十进制数字解析、零拷贝 `ZipArchive.OpenSlice` / `ZipWriter.Finish`、稠密列 `1..N` 快速序列化以及 `lin-community/gzip >=0.3.3`，将 `BenchRead1000Rows10Cols` 分配次数降低 **88.8%**（内存 `-72%`），`BenchWrite1000Rows10Cols` 分配次数降低 **96.4%**（仅 `316 allocs/op`）。
+- 剩余读取耗时（约 16.1 ms）主要分布在 `xml.XmlSliceReader` 完整 XML 1.0 词法分析（约 8.9 ms）与 1,000 个稀疏行 Map 写入；写出耗时（约 11.8 ms）主要由纯 Lin RFC 1951 DEFLATE 压缩（约 5.6 ms）与 XML 组装构成。10,000×10（10 万格）压测写入→重读→全量校验往返约 0.40 s 完成。
+- `BenchParseCellRef` 与 `BenchFormatCellRefInto` 均为零分配（`0 B/op`、`0 allocs/op`）。
 
 ### 验证覆盖
 
@@ -124,7 +126,7 @@ pub fun Demo() {
 
 ### 已知限制（Known Limitations）
 
-- **内置 ZIP 范围（`src/zip_io.lin`）**：支持 OOXML 所需的 Store（method 0）与 Deflate（method 8）无加密 ZIP32 条目，复用已入索引的纯 Lin `gzip >= 0.2.4` 与 `xml >= 0.1.0`（已提交 `lin.lock`）；加密条目、多卷归档与 ZIP64 扩展会被拒绝。
+- **内置 ZIP 范围（`src/zip_io.lin`）**：支持 OOXML 所需的 Store（method 0）与 Deflate（method 8）无加密 ZIP32 条目，复用已入索引的纯 Lin `gzip >= 0.3.3` 与 `xml >= 0.1.5`（已提交 `lin.lock`）；加密条目、多卷归档与 ZIP64 扩展会被拒绝。
 - **不支持图表、VBA/宏、条件格式、公式求值、旧版二进制 `.xls`**：已通过 `src/styles.lin` 与 `StreamWriter` 支持样式（`xl/styles.xml`）、列宽与合并单元格；不建模图表部件与公式缓存结果，仅原样保留公式文本。
 - **读写范围**：写出端始终使用 sharedStrings（不生成 `inlineStr`）；读取端两者都支持。富文本格式被扁平化为拼接纯文本，跳过注音 `<rPh>`。不支持 XLSB 或加密 OOXML。
 - **数值精度**：数值通过 Lin `0.20.2` 的 `AppendF64` 格式化，仅输出 15 位有效数字；超过 15 位有效数字的值可能无法逐位精确往返。15 位有效数字内的十进制值（测试矩阵使用精确的四分之一/分位值）可精确往返。NaN/Infinity 以 `.InvalidNumber` 拒绝。

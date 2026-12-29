@@ -1,4 +1,4 @@
-//! XML DOM helper routines shared by the XLSX reader modules.
+//! XML DOM and streaming slice helper routines shared by the XLSX reader and writer modules.
 
 import std.strings
 import xml
@@ -10,6 +10,14 @@ fun MapXmlError(e: xml.XmlError, label: String) -> XlsxError {
 		.LimitExceeded => XlsxError.New(.LimitExceeded, msg)
 		_ => XlsxError.New(.XmlError, msg)
 	}
+}
+
+fun SliceAfterUtf8Bom(bytes: List[U8]) -> Slice[U8] {
+	let n = bytes.Len()
+	if n >= 3 && bytes[0] == 0xEF as U8 && bytes[1] == 0xBB as U8 && bytes[2] == 0xBF as U8 {
+		return bytes[3..n]
+	}
+	bytes.AsSlice()
 }
 
 fun IsLocalName(name: String, local: String) -> Bool {
@@ -36,14 +44,56 @@ fun IsLocalName(name: String, local: String) -> Bool {
 	true
 }
 
-fun ParseXmlBytes(bytes: List[U8], limits: XlsxLimits, label: String) -> xml.XmlDoc ! XlsxError {
-	var start: I64 = 0
-	if bytes.Len() >= 3 && bytes[0] == 0xEF as U8 && bytes[1] == 0xBB as U8 && bytes[2] == 0xBF as U8 {
-		start = 3
+@Inline
+fun SliceEqAscii(s: Slice[U8], lit: String) -> Bool {
+	let n = s.Len()
+	if n != lit.Len() {
+		return false
 	}
-	let text = String.FromBytes(bytes[start..bytes.Len()])
+	var i: I64 = 0
+	for i < n {
+		if s[i] != lit.ByteAt(i) {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+@Inline
+fun SliceIsLocalName(name: Slice[U8], local: String) -> Bool {
+	let n = name.Len()
+	let m = local.Len()
+	if n == m {
+		var i: I64 = 0
+		for i < m {
+			if name[i] != local.ByteAt(i) {
+				return false
+			}
+			i += 1
+		}
+		return true
+	}
+	if n <= m + 1 {
+		return false
+	}
+	let start = n - m
+	if name[start - 1] != b':' {
+		return false
+	}
+	var i: I64 = 0
+	for i < m {
+		if name[start + i] != local.ByteAt(i) {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+fun ParseXmlBytes(bytes: List[U8], limits: XlsxLimits, label: String) -> xml.XmlDoc ! XlsxError {
 	let xmlLimits = xml.XmlLimits.New(128, 256, limits.maxEntryBytes)
-	match xml.ParseWith(text, xmlLimits) {
+	match xml.ParseSliceWith(SliceAfterUtf8Bom(bytes), xmlLimits) {
 		.Ok(doc) => .Ok(doc)
 		.Err(e) => .Err(MapXmlError(e, label))
 	}
@@ -125,116 +175,85 @@ fun FindChildElement(doc: xml.XmlDoc, parentIdx: I32, local: String) -> ?I32 {
 	.None
 }
 
-fun AppendAllText(doc: xml.XmlDoc, idx: I32, sb: StringBuilder) {
-	let node = match doc.NodeAt(idx) {
-		.Some(n) => n
-		.None => return
-	}
-	match node.kind {
-		.Text => {
-			sb.Append(node.value)
-		}
-		.Cdata => {
-			sb.Append(node.value)
-		}
-		.Element => {
-			var c = node.firstChild
-			var guard: I64 = 0
-			let limit = doc.nodes.Len() + 1
-			for c != xml.NO_NODE && guard < limit {
-				match doc.NodeAt(c) {
-					.Some(child) => {
-						AppendAllText(doc, c, sb)
-						c = child.nextSibling
-					}
-					.None => {
-						c = xml.NO_NODE
-					}
+const POW10_F64: Slice[F64] = [
+	1.0, 10.0, 100.0, 1000.0, 10000.0, 100000.0, 1000000.0, 10000000.0, 100000000.0, 1000000000.0,
+	10000000000.0, 100000000000.0, 1000000000000.0, 10000000000000.0, 100000000000000.0,
+	1000000000000000.0,
+]
+
+/// Appends XML 1.0 escaped element text directly into `sb`, validating illegal control characters
+/// and non-ASCII UTF-8 validity via `xml.ValidateXmlValue` only when non-ASCII bytes are present.
+fun AppendXmlTextEscapedChecked(sb: StringBuilder, s: String, label: String) -> Unit ! XlsxError {
+	let bytes = s.Bytes()
+	let n = bytes.Len()
+	var runStart: I64 = 0
+	var hasNonAscii = false
+	var i: I64 = 0
+	for i < n {
+		let b = bytes[i]
+		if b < 0x20u8 {
+			if b == 0x0Du8 {
+				if i > runStart {
+					sb.Append(s[runStart..i])
 				}
-				guard += 1
+				sb.Append("&#xD;")
+				i += 1
+				runStart = i
+			} else if b != 0x09u8 && b != 0x0Au8 {
+				return .Err(XlsxError.New(.XmlError, label + ": illegal XML 1.0 control character"))
+			} else {
+				i += 1
 			}
+		} else if b == b'&' || b == b'<' || b == b'>' {
+			if i > runStart {
+				sb.Append(s[runStart..i])
+			}
+			if b == b'&' {
+				sb.Append("&amp;")
+			} else if b == b'<' {
+				sb.Append("&lt;")
+			} else {
+				sb.Append("&gt;")
+			}
+			i += 1
+			runStart = i
+		} else {
+			if b >= 0x80u8 {
+				hasNonAscii = true
+			}
+			i += 1
 		}
-		_ => {}
 	}
+	if hasNonAscii {
+		match xml.ValidateXmlValue(s) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(MapXmlError(e, label))
+		}
+	}
+	if runStart < n {
+		sb.Append(s[runStart..n])
+	}
+	.Ok(.())
 }
 
-fun NodeText(doc: xml.XmlDoc, idx: I32) -> String {
-	match doc.NodeAt(idx) {
-		.Some(node) => {
-			let first = node.firstChild
-			if first == xml.NO_NODE {
-				return ""
-			}
-			match doc.NodeAt(first) {
-				.Some(child) => {
-					match child.kind {
-						.Text => {
-							if child.nextSibling == xml.NO_NODE {
-								return child.value
-							}
-						}
-						.Cdata => {
-							if child.nextSibling == xml.NO_NODE {
-								return child.value
-							}
-						}
-						_ => {}
-					}
-				}
-				.None => {}
-			}
-		}
-		.None => return ""
+fun ParseUnsignedStrictSlice(bytes: Slice[U8]) -> ?I64 {
+	let n = bytes.Len()
+	var lo: I64 = 0
+	var hi: I64 = n
+	for lo < hi && (bytes[lo] == b' ' || bytes[lo] == b'\t' || bytes[lo] == b'\n' || bytes[lo] == b'\r') {
+		lo += 1
 	}
-	let sb = StringBuilder.New()
-	AppendAllText(doc, idx, sb)
-	sb.Build()
-}
-
-fun CollectSharedText(doc: xml.XmlDoc, idx: I32, sb: StringBuilder) {
-	let node = match doc.NodeAt(idx) {
-		.Some(n) => n
-		.None => return
+	for hi > lo &&
+			(bytes[hi - 1] == b' ' || bytes[hi - 1] == b'\t' || bytes[hi - 1] == b'\n' || bytes[hi - 1] == b'\r') {
+		hi -= 1
 	}
-	match node.kind {
-		.Element => {
-			if IsLocalName(node.name, "rPh") {
-				return
-			}
-			if IsLocalName(node.name, "t") {
-				AppendAllText(doc, idx, sb)
-				return
-			}
-			var c = node.firstChild
-			var guard: I64 = 0
-			let limit = doc.nodes.Len() + 1
-			for c != xml.NO_NODE && guard < limit {
-				match doc.NodeAt(c) {
-					.Some(child) => {
-						CollectSharedText(doc, c, sb)
-						c = child.nextSibling
-					}
-					.None => {
-						c = xml.NO_NODE
-					}
-				}
-				guard += 1
-			}
-		}
-		_ => {}
-	}
-}
-
-fun ParseUnsignedStrict(raw: String) -> ?I64 {
-	let s = raw.Trim()
-	let n = s.Len()
-	if n == 0 {
+	if lo >= hi {
 		return .None
 	}
 	var acc: I64 = 0
-	var i: I64 = 0
-	for i < n {
-		let b = s.ByteAt(i)
+	var i = lo
+	for i < hi {
+		let b = bytes[i]
 		if b < b'0' || b > b'9' {
 			return .None
 		}
@@ -249,4 +268,120 @@ fun ParseUnsignedStrict(raw: String) -> ?I64 {
 		i += 1
 	}
 	.Some(acc)
+}
+
+/// Zero-alloc fast numeric cell parser for `Slice[U8]`: parses trimmed integers and exact
+/// `<= 15`-significant-digit decimals inline (`0 ULP` via exact IEEE-754 `mantissa / 10^k`),
+/// falling back to `F64.Parse` only for long mantissas or scientific notation.
+fun ParseFastCellNumberSlice(bytes: Slice[U8]) -> ?F64 {
+	let n = bytes.Len()
+	var lo: I64 = 0
+	var hi: I64 = n
+	for lo < hi && (bytes[lo] == b' ' || bytes[lo] == b'\t' || bytes[lo] == b'\n' || bytes[lo] == b'\r') {
+		lo += 1
+	}
+	for hi > lo &&
+			(bytes[hi - 1] == b' ' || bytes[hi - 1] == b'\t' || bytes[hi - 1] == b'\n' || bytes[hi - 1] == b'\r') {
+		hi -= 1
+	}
+	if lo >= hi {
+		return .None
+	}
+	var i = lo
+	var neg = false
+	let first = bytes[i]
+	if first == b'-' {
+		neg = true
+		i += 1
+	} else if first == b'+' {
+		i += 1
+	}
+	if i < hi {
+		var mantissa: I64 = 0
+		var sigDigits: I64 = 0
+		var seenDot = false
+		var fracDigits: I64 = 0
+		var totalDigits: I64 = 0
+		var fastOk = true
+		for i < hi {
+			let b = bytes[i]
+			if b >= b'0' && b <= b'9' {
+				let d = (b - b'0') as I64
+				totalDigits += 1
+				if seenDot {
+					fracDigits += 1
+				}
+				if sigDigits > 0 || d != 0 {
+					sigDigits += 1
+					if sigDigits > 15 {
+						fastOk = false
+						break
+					}
+					mantissa = mantissa * 10 + d
+				}
+			} else if b == b'.' && !seenDot {
+				seenDot = true
+			} else {
+				fastOk = false
+				break
+			}
+			i += 1
+		}
+		if fastOk && totalDigits > 0 && fracDigits <= 15 {
+			var v = mantissa as F64
+			if fracDigits > 0 {
+				v = v / POW10_F64[fracDigits]
+			}
+			if neg {
+				v = -v
+			}
+			return .Some(v)
+		}
+	}
+	F64.Parse(String.FromBytes(bytes[lo..hi]))
+}
+
+fun SliceIsAllAsciiSpace(bytes: Slice[U8]) -> Bool {
+	var i: I64 = 0
+	let n = bytes.Len()
+	for i < n {
+		let b = bytes[i]
+		if b != b' ' && b != b'\t' && b != b'\n' && b != b'\r' {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+fun SliceTrimmedBool(bytes: Slice[U8]) -> ?Bool {
+	let n = bytes.Len()
+	var lo: I64 = 0
+	var hi: I64 = n
+	for lo < hi && (bytes[lo] == b' ' || bytes[lo] == b'\t' || bytes[lo] == b'\n' || bytes[lo] == b'\r') {
+		lo += 1
+	}
+	for hi > lo &&
+			(bytes[hi - 1] == b' ' || bytes[hi - 1] == b'\t' || bytes[hi - 1] == b'\n' || bytes[hi - 1] == b'\r') {
+		hi -= 1
+	}
+	let span = hi - lo
+	if span == 1 {
+		let b = bytes[lo]
+		if b == b'1' {
+			return .Some(true)
+		}
+		if b == b'0' {
+			return .Some(false)
+		}
+		return .None
+	}
+	let trimmed = bytes[lo..hi]
+	if SliceEqAscii(trimmed, "true") || SliceEqAscii(trimmed, "TRUE") {
+		return .Some(true)
+	}
+	if SliceEqAscii(trimmed, "false") || SliceEqAscii(trimmed, "FALSE") {
+		return .Some(false)
+	}
+	.None
 }

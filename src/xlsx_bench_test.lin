@@ -204,3 +204,124 @@ fun BenchSharedStringsDedup(b: ^testing.Bench) {
 		panic "bench SharedStringsDedup sink was not consumed"
 	}
 }
+
+@Bench
+fun BenchWriteInto1000Rows10Cols(b: ^testing.Bench) {
+	let workbooks: List[Workbook] = []
+	var totalBytes: I64 = 0
+	var v: I64 = 0
+	for v < 4 {
+		let wb = match BuildMixedWorkbook(1000, 10, v) {
+			.Ok(w) => w
+			.Err(e) => panic ("bench build writeInto workbook: " + e.ToString())
+		}
+		let probe = match Write(wb) {
+			.Ok(out) => out
+			.Err(e) => panic ("bench probe writeInto: " + e.ToString())
+		}
+		totalBytes += probe.Len()
+		workbooks.Push(wb)
+		v += 1
+	}
+	b.SetBytes(totalBytes / 4)
+	let reusable = List[U8].WithCapacity(128 * 1024)
+	let idx: List[I64] = [0]
+	let sink: List[I64] = [0]
+	b.Iter { =>
+		let pos = idx[0] % workbooks.Len()
+		idx.Set(0, idx[0] + 1)
+		reusable.Clear()
+		match WriteInto(workbooks[pos], reusable) {
+			.Ok(written) => {
+				if written == 0 {
+					panic "bench WriteInto1000Rows10Cols produced empty archive"
+				}
+				sink.Set(0, sink[0] + written)
+				b.Keep(written)
+			}
+			.Err(e) => panic ("bench WriteInto1000Rows10Cols: " + e.ToString())
+		}
+	}
+	b.Keep(sink[0])
+	if sink[0] <= 0 {
+		panic "bench WriteInto1000Rows10Cols sink was not consumed"
+	}
+}
+
+@Bench
+fun BenchReadSlice1000Rows10Cols(b: ^testing.Bench) {
+	let samples = BenchFormatSamples(1000, 10)
+	var totalBytes: I64 = 0
+	var i: I64 = 0
+	for i < samples.Len() {
+		totalBytes += samples[i].Len()
+		i += 1
+	}
+	b.SetBytes(totalBytes / samples.Len())
+	let idx: List[I64] = [0]
+	let sink: List[I64] = [0]
+	b.Iter { =>
+		let pos = idx[0] % samples.Len()
+		idx.Set(0, idx[0] + 1)
+		match ReadSlice(samples[pos].AsSlice()) {
+			.Ok(wb) => {
+				let cells = wb.CellCount()
+				if cells != 10000 || wb.sheets.Len() != 1 {
+					panic "bench ReadSlice1000Rows10Cols unexpected workbook shape"
+				}
+				let sheet = wb.sheets[0]
+				let weight = BenchCellWeight(sheet.Get(1000, 10)) + BenchCellWeight(sheet.Get(500, 8))
+				sink.Set(0, sink[0] + cells + sheet.RowCount() + weight)
+				b.Keep(cells)
+			}
+			.Err(e) => panic ("bench ReadSlice1000Rows10Cols: " + e.ToString())
+		}
+	}
+	b.Keep(sink[0])
+	if sink[0] <= 0 {
+		panic "bench ReadSlice1000Rows10Cols sink was not consumed"
+	}
+}
+
+@Bench
+fun BenchFormatCellRefInto(b: ^testing.Bench) {
+	let coords: List[CellRef] = []
+	var totalLen: I64 = 0
+	var g: I64 = 0
+	for g < 4 {
+		var i: I64 = 0
+		for i < 256 {
+			let row = 1 + (i * 97 + g * 31) % 1048576
+			let col = 1 + (i * 53 + g * 17) % 16384
+			let ref = match FormatCellRef(row, col) {
+				.Ok(s) => s
+				.Err(e) => panic ("bench format cell ref into: " + e.ToString())
+			}
+			totalLen += ref.Len()
+			coords.Push(CellRef.New(row, col))
+			i += 1
+		}
+		g += 1
+	}
+	b.SetBytes(totalLen / coords.Len())
+	let dst = List[U8].WithCapacity(16)
+	let idx: List[I64] = [0]
+	let sink: List[I64] = [0]
+	b.Iter { =>
+		let pos = idx[0] % coords.Len()
+		idx.Set(0, idx[0] + 1)
+		dst.Clear()
+		let c = coords[pos]
+		match FormatCellRefInto(c.row, c.col, dst) {
+			.Ok(n) => {
+				sink.Set(0, sink[0] + n)
+				b.Keep(n)
+			}
+			.Err(e) => panic ("bench FormatCellRefInto: " + e.ToString())
+		}
+	}
+	b.Keep(sink[0])
+	if sink[0] <= 0 {
+		panic "bench FormatCellRefInto sink was not consumed"
+	}
+}

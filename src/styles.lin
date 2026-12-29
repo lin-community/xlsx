@@ -388,10 +388,10 @@ fun AppendSheetMergesXml(sb: StringBuilder, merges: List[MergeRange]) -> Unit ! 
 	.Ok(.())
 }
 
-fun FindColonIndex(s: String) -> I64 {
+fun FindColonIndexSlice(bytes: Slice[U8]) -> I64 {
 	var i: I64 = 0
-	for i < s.Len() {
-		if s.ByteAt(i) == b':' {
+	for i < bytes.Len() {
+		if bytes[i] == b':' {
 			return i
 		}
 		i += 1
