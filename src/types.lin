@@ -110,16 +110,25 @@ def CellRef: Eq {
 	}
 }
 
-/// Sparse worksheet: `rows[row][col] -> CellValue` with 1-based coordinates.
+/// Sparse worksheet: `rows[row][col] -> CellValue` with 1-based coordinates, plus column widths, merged ranges, and cell style indices.
 pub struct Sheet {
 	pub name: String
 	pub rows: Map[I64, Map[I64, CellValue]]
+	pub colWidths: List[ColWidthSpec] = []
+	pub merges: List[MergeRange] = []
+	pub cellStyles: Map[I64, Map[I64, I64]] = [:]
 }
 
 def Sheet {
 	/// Creates an empty worksheet with `name`.
 	pub fun New(name: String) -> Sheet {
-		Sheet{ name: name; rows: [:] }
+		Sheet{
+			name: name
+			rows: [:]
+			colWidths: []
+			merges: []
+			cellStyles: [:]
+		}
 	}
 
 	/// Returns the cell at `(row, col)`, or `.Empty` when absent or out of bounds.
@@ -205,17 +214,130 @@ def Sheet {
 	pub fun RowCount(self) -> I64 {
 		self.rows.Len()
 	}
+
+	/// Sets a safe string cell with OWASP formula injection neutralization (`=+-@\t\r`).
+	pub fun SetSafeString(var self, row: I64, col: I64, raw: String) -> Unit ! XlsxError {
+		self.Set(row, col, .Str(SanitizeFormulaInjection(raw)))
+	}
+
+	/// Assigns a registered workbook style index (`>= 0`) to `(row, col)`.
+	pub fun SetStyle(var self, row: I64, col: I64, styleId: I64) -> Unit ! XlsxError {
+		if row < 1 || row > MAX_ROW || col < 1 || col > MAX_COL {
+			return .Err(XlsxError.New(.InvalidCellRef, "cell coordinate out of range"))
+		}
+		if styleId < 0 {
+			return .Err(XlsxError.New(.InvalidFormat, "styleId must be non-negative"))
+		}
+		match self.cellStyles.Get(row) {
+			.Some(cols) => {
+				cols.Set(col, styleId)
+			}
+			.None => {
+				let cols: Map[I64, I64] = [:]
+				cols.Set(col, styleId)
+				self.cellStyles.Set(row, cols)
+			}
+		}
+		.Ok(.())
+	}
+
+	/// Returns the style index at `(row, col)` (defaults to `0`).
+	pub fun StyleAt(self, row: I64, col: I64) -> I64 {
+		match self.cellStyles.Get(row) {
+			.Some(cols) => match cols.Get(col) {
+				.Some(sid) => sid
+				.None => 0
+			}
+			.None => 0
+		}
+	}
+
+	/// Sets both value and registered style index on `(row, col)`.
+	pub fun SetStyled(var self, row: I64, col: I64, value: CellValue, styleId: I64) -> Unit ! XlsxError {
+		try self.Set(row, col, value)
+		self.SetStyle(row, col, styleId)
+	}
+
+	/// Sets the display width (in Excel character units, `(0, 255]`) for a single 1-based column.
+	pub fun SetColWidth(var self, col: I64, width: F64) -> Unit ! XlsxError {
+		self.SetColRangeWidth(col, col, width)
+	}
+
+	/// Sets the display width for an inclusive 1-based column range `[minCol..maxCol]`.
+	pub fun SetColRangeWidth(var self, minCol: I64, maxCol: I64, width: F64) -> Unit ! XlsxError {
+		if minCol < 1 || maxCol < minCol || maxCol > MAX_COL {
+			return .Err(XlsxError.New(.InvalidCellRef, "invalid column range"))
+		}
+		if width <= 0.0 || width > 255.0 {
+			return .Err(XlsxError.New(.InvalidFormat, "column width must be in (0, 255]"))
+		}
+		self.colWidths.Push(ColWidthSpec{ minCol: minCol; maxCol: maxCol; width: width })
+		.Ok(.())
+	}
+
+	/// Registers a merged cell range `(startRow, startCol) .. (endRow, endCol)`.
+	pub fun MergeCells(var self, startRow: I64, startCol: I64, endRow: I64, endCol: I64) -> Unit ! XlsxError {
+		if startRow < 1 || endRow < startRow || endRow > MAX_ROW || startCol < 1 ||
+				endCol < startCol || endCol > MAX_COL {
+			return .Err(XlsxError.New(.InvalidCellRef, "invalid merge cell range"))
+		}
+		self.merges.Push(MergeRange{
+			startRow: startRow
+			startCol: startCol
+			endRow: endRow
+			endCol: endCol
+		})
+		.Ok(.())
+	}
 }
 
-/// Sparse workbook holding an ordered list of worksheets.
+/// Sparse workbook holding an ordered list of worksheets and registered cell styles (`xl/styles.xml`).
 pub struct Workbook {
 	pub sheets: List[Sheet]
+	pub styles: List[CellStyle] = []
 }
 
 def Workbook {
 	/// Creates an empty workbook (add at least one sheet before writing).
 	pub fun New() -> Workbook {
-		Workbook{ sheets: [] }
+		Workbook{ sheets: []; styles: [] }
+	}
+
+	/// Registers a `CellStyle` in `xl/styles.xml` and returns its 1-based style index (`s="N"`).
+	pub fun AddStyle(var self, style: CellStyle) -> I64 ! XlsxError {
+		_ = try NormalizeStyleArgb(style.fontColor)
+		_ = try NormalizeStyleArgb(style.fillColor)
+		if style.fontSize <= 0.0 || style.fontSize > 409.0 {
+			return .Err(XlsxError.New(.InvalidFormat, "fontSize must be in (0, 409]"))
+		}
+		self.styles.Push(style)
+		.Ok(self.styles.Len())
+	}
+
+	/// Sets a cell value and registered style index in the sheet at `sheetIdx`.
+	pub fun SetStyledCell(
+		var self,
+		sheetIdx: I64,
+		row: I64,
+		col: I64,
+		value: CellValue,
+		styleId: I64,
+	) -> Unit ! XlsxError {
+		if sheetIdx < 0 || sheetIdx >= self.sheets.Len() {
+			return .Err(XlsxError.New(.InvalidFormat, "sheet index out of range: " + sheetIdx.ToString()))
+		}
+		if styleId < 0 || styleId > self.styles.Len() {
+			return .Err(XlsxError.New(.InvalidFormat, "style index out of range: " + styleId.ToString()))
+		}
+		var sheet = self.sheets[sheetIdx]
+		try sheet.SetStyled(row, col, value, styleId)
+		self.sheets.Set(sheetIdx, sheet)
+		.Ok(.())
+	}
+
+	/// Sets an OWASP formula-injection-sanitized string cell in `sheetIdx`.
+	pub fun SetSafeString(var self, sheetIdx: I64, row: I64, col: I64, raw: String) -> Unit ! XlsxError {
+		self.SetCell(sheetIdx, row, col, .Str(SanitizeFormulaInjection(raw)))
 	}
 
 	/// Appends a new empty sheet named `name` and returns its zero-based index.

@@ -1,0 +1,201 @@
+//! Unit, round-trip, security, and benchmark tests for `xl/styles.xml`, `<cols>`, `<mergeCells>`,
+//! OWASP formula injection sanitization, and `StreamWriter`.
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.strings
+import std.testing
+
+@Test
+fun TestStylesColsMergesFormulaGuardAndRoundTrip(t: ^testing.Test) {
+	var wb = Workbook.New()
+	let headerStyle = match wb.AddStyle(CellStyle{
+		fontName: "Inter"
+		fontSize: 12.0
+		bold: true
+		fontColor: "#FFFFFF"
+		fillColor: "#0EA5E9"
+		border: .Thin
+		hAlign: .Center
+		vAlign: .Center
+		wrapText: true
+	}) {
+		.Ok(id) => id
+		.Err(e) => panic e.ToString()
+	}
+	let moneyStyle = match wb.AddStyle(CellStyle{ numFmt: "#,##0.00"; hAlign: .Right; border: .Thin }) {
+		.Ok(id) => id
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(headerStyle, 1, "first style id is 1")
+	t.Equal(moneyStyle, 2, "second style id is 2")
+
+	// Verify xl/styles.xml generation directly
+	let stylesXml = match BuildStylesXml(wb.styles) {
+		.Ok(x) => x
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(stylesXml.Contains("FF0EA5E9"), true, "fill color serialized")
+	t.Equal(stylesXml.Contains("#,##0.00"), true, "custom numFmt serialized")
+	t.Equal(stylesXml.Contains(#"wrapText="1""#), true, "alignment serialized")
+
+	// Invalid hex color MUST fail!
+	match wb.AddStyle(CellStyle{ fontColor: "ZZZZZZ" }) {
+		.Ok(_) => t.Fail("invalid hex color must fail")
+		.Err(_) => {}
+	}
+
+	let sIdx = match wb.AddSheet("Quarterly") {
+		.Ok(i) => i
+		.Err(e) => panic e.ToString()
+	}
+	var sh = wb.sheets[sIdx]
+	_ = match sh.SetColWidth(1, 24.5) {
+		.Ok(_) => .()
+		.Err(e) => panic e.ToString()
+	}
+	_ = match sh.SetColRangeWidth(2, 3, 16.0) {
+		.Ok(_) => .()
+		.Err(e) => panic e.ToString()
+	}
+	_ = match sh.MergeCells(1, 1, 1, 3) {
+		.Ok(_) => .()
+		.Err(e) => panic e.ToString()
+	}
+	wb.sheets.Set(sIdx, sh)
+
+	_ = match wb.SetStyledCell(sIdx, 1, 1, .Str("Q4 Financial Report"), headerStyle) {
+		.Ok(_) => .()
+		.Err(e) => panic e.ToString()
+	}
+	_ = match wb.SetSafeString(sIdx, 2, 1, "=CMD|' /C calc'!A0") {
+		.Ok(_) => .()
+		.Err(e) => panic e.ToString()
+	}
+	_ = match wb.SetStyledCell(sIdx, 2, 2, .Num(1234.5), moneyStyle) {
+		.Ok(_) => .()
+		.Err(e) => panic e.ToString()
+	}
+	_ = match wb.SetCell(sIdx, 2, 3, .Formula("SUM(B2:B2)")) {
+		.Ok(_) => .()
+		.Err(e) => panic e.ToString()
+	}
+
+	let bytes = match Write(wb) {
+		.Ok(b) => b
+		.Err(e) => panic e.ToString()
+	}
+	let back = match Read(bytes) {
+		.Ok(w) => w
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(back.sheets.Len(), 1, "1 sheet read back")
+	let s0 = back.sheets[0]
+	t.Equal(s0.colWidths.Len(), 2, "2 col width specs round-tripped")
+	t.Equal(s0.merges.Len(), 1, "1 merge range round-tripped")
+	t.Equal(
+		s0.merges[0] == MergeRange{
+			startRow: 1
+			startCol: 1
+			endRow: 1
+			endCol: 3
+		},
+		true,
+		"A1:C1 merge preserved",
+	)
+	t.Equal(s0.StyleAt(1, 1), 1, "header style index round-tripped")
+	t.Equal(s0.StyleAt(2, 2), 2, "money style index round-tripped")
+	t.Equal(s0.Get(2, 1) == .Str("'=CMD|' /C calc'!A0"), true, "OWASP formula injection neutralized")
+	t.Equal(s0.Get(2, 3) == .Formula("SUM(B2:B2)"), true, "explicit Formula cell preserved")
+
+	// OWASP full 6-char set check
+	t.Equal(SanitizeFormulaInjection("+1+1"), "'+1+1", "+ guarded")
+	t.Equal(SanitizeFormulaInjection("-1-1"), "'-1-1", "- guarded")
+	t.Equal(SanitizeFormulaInjection("@SUM(A1)"), "'@SUM(A1)", "@ guarded")
+	t.Equal(SanitizeFormulaInjection("\t=1"), "'\t=1", "tab guarded")
+	t.Equal(SanitizeFormulaInjection("\r=1"), "'\r=1", "CR guarded")
+}
+
+@Test
+fun TestStreamWriterLowMemoryRoundTripAndRowOrder(t: ^testing.Test) {
+	var sw = StreamWriter.New()
+	let hdrStyle = match sw.AddStyle(CellStyle{ bold: true; fillColor: "F1F5F9" }) {
+		.Ok(id) => id
+		.Err(e) => panic e.ToString()
+	}
+	match sw.BeginSheet("Streamed", [ColWidthSpec{ minCol: 1; maxCol: 3; width: 18.0 }], [
+		MergeRange{
+			startRow: 1
+			startCol: 1
+			endRow: 1
+			endCol: 3
+		},
+	]) {
+		.Ok(_) => {}
+		.Err(e) => panic e.ToString()
+	}
+	match sw.WriteStyledRow(1, [.Str("Exported Orders")], [hdrStyle]) {
+		.Ok(_) => {}
+		.Err(e) => panic e.ToString()
+	}
+	match sw.WriteRow(2, [.Str(#"=HYPERLINK("http://evil")"#), .Num(99.5), .Bool(true), .Formula("B2*2")]) {
+		.Ok(_) => {}
+		.Err(e) => panic e.ToString()
+	}
+	// Non-monotonic row number MUST fail!
+	match sw.WriteRow(2, [.Str("dup")]) {
+		.Ok(_) => t.Fail("non-increasing rowNum must fail")
+		.Err(_) => {}
+	}
+	let xlsxBytes = match sw.Finish() {
+		.Ok(b) => b
+		.Err(e) => panic e.ToString()
+	}
+	let wb = match Read(xlsxBytes) {
+		.Ok(w) => w
+		.Err(e) => panic e.ToString()
+	}
+	let sh = wb.sheets[0]
+	t.Equal(sh.name, "Streamed", "streamed sheet name")
+	t.Equal(sh.merges.Len(), 1, "streamed mergeCells preserved")
+	t.Equal(sh.colWidths.Len(), 1, "streamed cols preserved")
+	t.Equal(sh.Get(2, 1) == .Str(#"'=HYPERLINK("http://evil")"#), true, "StreamWriter sanitized formula injection")
+	t.Equal(sh.Get(2, 2) == .Num(99.5), true, "StreamWriter number")
+	t.Equal(sh.Get(2, 3) == .Bool(true), true, "StreamWriter bool")
+	t.Equal(sh.Get(2, 4) == .Formula("B2*2"), true, "StreamWriter formula")
+}
+
+@Bench
+fun BenchStreamWriter1000Rows6Cols(b: ^testing.Bench) {
+	b.Iter { =>
+		var sw = StreamWriter.New()
+		let sid = match sw.AddStyle(CellStyle{ bold: true; numFmt: "#,##0.00" }) {
+			.Ok(id) => id
+			.Err(e) => panic e.ToString()
+		}
+		match sw.BeginSheet("Bench", [ColWidthSpec{ minCol: 1; maxCol: 6; width: 15.0 }], []) {
+			.Ok(_) => {}
+			.Err(e) => panic e.ToString()
+		}
+		var r: I64 = 1
+		for r <= 1000 {
+			match sw.WriteStyledRow(
+				r,
+				[
+					.Str("item"), .Num(r as F64), .Num(12.5), .Bool(r % 2 == 0), .Str("ok"),
+					.Formula("B1+C1"),
+				],
+				[0, sid, sid, 0, 0, 0],
+			) {
+				.Ok(_) => {}
+				.Err(e) => panic e.ToString()
+			}
+			r += 1
+		}
+		let out = match sw.Finish() {
+			.Ok(bs) => bs
+			.Err(e) => panic e.ToString()
+		}
+		b.Keep(out.Len())
+	}
+}

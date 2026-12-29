@@ -1,0 +1,400 @@
+//! OOXML `xl/styles.xml` style definitions, column widths, merged cell ranges, and OWASP formula injection guard.
+
+/// Cell border line weight for `CellStyle`.
+pub enum BorderStyle {
+	None
+	Thin
+	Medium
+}
+
+def BorderStyle: Eq, ToString {
+	pub fun Eq(self, other: BorderStyle) -> Bool {
+		match self {
+			.None => match other {
+				.None => true
+				_ => false
+			}
+			.Thin => match other {
+				.Thin => true
+				_ => false
+			}
+			.Medium => match other {
+				.Medium => true
+				_ => false
+			}
+		}
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.None => "none"
+			.Thin => "thin"
+			.Medium => "medium"
+		}
+	}
+}
+
+/// Horizontal text alignment inside a cell.
+pub enum HorizontalAlign {
+	General
+	Left
+	Center
+	Right
+}
+
+def HorizontalAlign: ToString {
+	pub fun ToString(self) -> String {
+		match self {
+			.General => "general"
+			.Left => "left"
+			.Center => "center"
+			.Right => "right"
+		}
+	}
+}
+
+/// Vertical text alignment inside a cell.
+pub enum VerticalAlign {
+	Bottom
+	Center
+	Top
+}
+
+def VerticalAlign: ToString {
+	pub fun ToString(self) -> String {
+		match self {
+			.Bottom => "bottom"
+			.Center => "center"
+			.Top => "top"
+		}
+	}
+}
+
+/// Declarative worksheet cell style serialized into `xl/styles.xml` (`<fonts>`, `<fills>`, `<borders>`, `<numFmts>`, `<cellXfs>`).
+pub struct CellStyle {
+	pub fontName: String = "Calibri"
+	pub fontSize: F64 = 11.0
+	pub bold: Bool = false
+	pub italic: Bool = false
+	/// Optional RGB hex color (`"0F172A"` or `"#0F172A"` or `"FF0F172A"`).
+	pub fontColor: String = ""
+	/// Optional solid background fill RGB hex color (`"E0F2FE"` or `"#E0F2FE"`).
+	pub fillColor: String = ""
+	pub border: BorderStyle = .None
+	/// Optional Excel number format code (e.g. `"#,##0.00"`, `"yyyy-mm-dd"`, `"0.0%"`).
+	pub numFmt: String = ""
+	pub hAlign: HorizontalAlign = .General
+	pub vAlign: VerticalAlign = .Bottom
+	pub wrapText: Bool = false
+}
+
+/// Column width specification emitted inside `<cols><col .../></cols>`.
+pub struct ColWidthSpec {
+	pub minCol: I64
+	pub maxCol: I64
+	pub width: F64
+}
+
+/// Merged cell range emitted inside `<mergeCells><mergeCell ref="A1:C1"/></mergeCells>`.
+pub struct MergeRange {
+	pub startRow: I64
+	pub startCol: I64
+	pub endRow: I64
+	pub endCol: I64
+}
+
+def MergeRange: Eq {
+	pub fun Eq(self, other: MergeRange) -> Bool {
+		self.startRow == other.startRow && self.startCol == other.startCol &&
+			self.endRow == other.endRow && self.endCol == other.endCol
+	}
+}
+
+/// Neutralizes OWASP spreadsheet formula injection (`=`, `+`, `-`, `@`, `\t`, `\r`)
+/// by prepending a single quote `'` when exporting untrusted user text.
+pub fun SanitizeFormulaInjection(raw: String) -> String {
+	if raw.Len() == 0 {
+		return ""
+	}
+	let b = raw.ByteAt(0)
+	if b == b'=' || b == b'+' || b == b'-' || b == b'@' || b == b'\t' || b == b'\r' {
+		return "'" + raw
+	}
+	raw
+}
+
+fun IsHexChar(b: U8) -> Bool {
+	(b >= b'0' && b <= b'9') || (b >= b'a' && b <= b'f') || (b >= b'A' && b <= b'F')
+}
+
+/// Normalizes `"#RRGGBB"`, `"RRGGBB"`, or `"AARRGGBB"` to uppercase 8-char ARGB `"FFRRGGBB"` / `"AARRGGBB"`.
+pub fun NormalizeStyleArgb(raw: String) -> String ! XlsxError {
+	if raw.Len() == 0 {
+		return .Ok("")
+	}
+	let s = if raw.ByteAt(0) == b'#' {
+		raw[1..raw.Len()]
+	} else {
+		raw
+	}
+	if s.Len() != 6 && s.Len() != 8 {
+		return .Err(XlsxError.New(.InvalidFormat, "xlsx: style color must be RRGGBB or AARRGGBB hex: " + raw))
+	}
+	let sb = StringBuilder.WithCapacity(8)
+	if s.Len() == 6 {
+		sb.Append("FF")
+	}
+	var i: I64 = 0
+	for i < s.Len() {
+		let b = s.ByteAt(i)
+		if !IsHexChar(b) {
+			return .Err(XlsxError.New(.InvalidFormat, "xlsx: invalid hex digit in color: " + raw))
+		}
+		if b >= b'a' && b <= b'f' {
+			sb.AppendByte(b - 32u8)
+		} else {
+			sb.AppendByte(b)
+		}
+		i += 1
+	}
+	.Ok(sb.Build())
+}
+
+/// Builds a standards-compliant OOXML `xl/styles.xml` document for `styles` (style index `0` is always default;
+/// user styles registered via `Workbook.AddStyle` are 1-based indices `1..styles.Len()`).
+pub fun BuildStylesXml(styles: List[CellStyle]) -> String ! XlsxError {
+	let customFmts: List[String] = []
+	let numFmtIds: List[I64] = []
+	let fontXmls: List[String] = [#"<font><sz val="11"/><name val="Calibri"/></font>"#]
+	let fillXmls: List[String] = [
+		#"<fill><patternFill patternType="none"/></fill>"#,
+		#"<fill><patternFill patternType="gray125"/></fill>"#,
+	]
+	let borderXmls: List[String] = ["<border><left/><right/><top/><bottom/><diagonal/></border>"]
+	let xfXmls: List[String] = [#"<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>"#]
+
+	var i: I64 = 0
+	for i < styles.Len() {
+		let st = styles[i]
+		if st.fontSize <= 0.0 || st.fontSize > 409.0 {
+			return .Err(XlsxError.New(.InvalidFormat, "xlsx: fontSize must be in (0, 409]"))
+		}
+		// 1. Number format (custom IDs start at 164 per OOXML)
+		var fmtId: I64 = 0
+		if st.numFmt.Len() > 0 {
+			fmtId = 164 + customFmts.Len()
+			let escCode = try EscapeAttrChecked(st.numFmt, "numFmt")
+			customFmts.Push(#"<numFmt numFmtId=""# + fmtId.ToString() + #"" formatCode=""# + escCode + #""/>"#)
+			numFmtIds.Push(fmtId)
+		}
+
+		// 2. Font
+		let fontColor = try NormalizeStyleArgb(st.fontColor)
+		let fontName = try EscapeAttrChecked(
+			if st.fontName.Len() > 0 {
+				st.fontName
+			} else {
+				"Calibri"
+			},
+			"fontName",
+		)
+		let fsb = StringBuilder.WithCapacity(128)
+		fsb.Append("<font>")
+		if st.bold {
+			fsb.Append("<b/>")
+		}
+		if st.italic {
+			fsb.Append("<i/>")
+		}
+		fsb.Append(#"<sz val=""#)
+		fsb.AppendF64(st.fontSize)
+		fsb.Append(#""/>"#)
+		if fontColor.Len() > 0 {
+			fsb.Append(#"<color rgb=""#)
+			fsb.Append(fontColor)
+			fsb.Append(#""/>"#)
+		}
+		fsb.Append(#"<name val=""#)
+		fsb.Append(fontName)
+		fsb.Append(#""/></font>"#)
+		let fontId = fontXmls.Len()
+		fontXmls.Push(fsb.Build())
+
+		// 3. Fill
+		let fillColor = try NormalizeStyleArgb(st.fillColor)
+		var fillId: I64 = 0
+		if fillColor.Len() > 0 {
+			fillId = fillXmls.Len()
+			fillXmls.Push(#"<fill><patternFill patternType="solid"><fgColor rgb=""# + fillColor +
+				#""/><bgColor indexed="64"/></patternFill></fill>"#)
+		}
+
+		// 4. Border
+		var borderId: I64 = 0
+		if st.border != .None {
+			let bstyle = st.border.ToString()
+			borderId = borderXmls.Len()
+			borderXmls.Push(#"<border><left style=""# + bstyle + #""/><right style=""# + bstyle +
+				#""/><top style=""# + bstyle + #""/><bottom style=""# + bstyle +
+				#""/><diagonal/></border>"#)
+		}
+
+		// 5. CellXf
+		let xsb = StringBuilder.WithCapacity(160)
+		xsb.Append(#"<xf numFmtId=""#)
+		xsb.AppendI64(fmtId)
+		xsb.Append(#"" fontId=""#)
+		xsb.AppendI64(fontId)
+		xsb.Append(#"" fillId=""#)
+		xsb.AppendI64(fillId)
+		xsb.Append(#"" borderId=""#)
+		xsb.AppendI64(borderId)
+		xsb.Append(#"" xfId="0""#)
+		if fmtId > 0 {
+			xsb.Append(#" applyNumberFormat="1""#)
+		}
+		xsb.Append(#" applyFont="1""#)
+		if fillId > 0 {
+			xsb.Append(#" applyFill="1""#)
+		}
+		if borderId > 0 {
+			xsb.Append(#" applyBorder="1""#)
+		}
+		let needAlign = st.wrapText || st.hAlign.ToString() != "general" || st.vAlign.ToString() != "bottom"
+		if needAlign {
+			xsb.Append(#" applyAlignment="1"><alignment horizontal=""#)
+			xsb.Append(st.hAlign.ToString())
+			xsb.Append(#"" vertical=""#)
+			xsb.Append(st.vAlign.ToString())
+			xsb.Append("\"")
+			if st.wrapText {
+				xsb.Append(#" wrapText="1""#)
+			}
+			xsb.Append("/></xf>")
+		} else {
+			xsb.Append("/>")
+		}
+		xfXmls.Push(xsb.Build())
+		i += 1
+	}
+	_ = numFmtIds
+
+	let sb = StringBuilder.WithCapacity(512 + styles.Len() * 256)
+	sb.Append(#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#)
+	sb.Append(#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">"#)
+	if customFmts.Len() > 0 {
+		sb.Append(#"<numFmts count=""#)
+		sb.AppendI64(customFmts.Len())
+		sb.Append("\">")
+		var fi: I64 = 0
+		for fi < customFmts.Len() {
+			sb.Append(customFmts[fi])
+			fi += 1
+		}
+		sb.Append("</numFmts>")
+	}
+	sb.Append(#"<fonts count=""#)
+	sb.AppendI64(fontXmls.Len())
+	sb.Append("\">")
+	var fni: I64 = 0
+	for fni < fontXmls.Len() {
+		sb.Append(fontXmls[fni])
+		fni += 1
+	}
+	sb.Append("</fonts>")
+
+	sb.Append(#"<fills count=""#)
+	sb.AppendI64(fillXmls.Len())
+	sb.Append("\">")
+	var fli: I64 = 0
+	for fli < fillXmls.Len() {
+		sb.Append(fillXmls[fli])
+		fli += 1
+	}
+	sb.Append("</fills>")
+
+	sb.Append(#"<borders count=""#)
+	sb.AppendI64(borderXmls.Len())
+	sb.Append("\">")
+	var bi: I64 = 0
+	for bi < borderXmls.Len() {
+		sb.Append(borderXmls[bi])
+		bi += 1
+	}
+	sb.Append("</borders>")
+
+	sb.Append(#"<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>"#)
+	sb.Append(#"<cellXfs count=""#)
+	sb.AppendI64(xfXmls.Len())
+	sb.Append("\">")
+	var xi: I64 = 0
+	for xi < xfXmls.Len() {
+		sb.Append(xfXmls[xi])
+		xi += 1
+	}
+	sb.Append("</cellXfs></styleSheet>")
+	.Ok(sb.Build())
+}
+
+fun AppendSheetColsXml(sb: StringBuilder, cols: List[ColWidthSpec]) -> Unit ! XlsxError {
+	if cols.Len() == 0 {
+		return .Ok(.())
+	}
+	sb.Append("<cols>")
+	var i: I64 = 0
+	for i < cols.Len() {
+		let c = cols[i]
+		if c.minCol < 1 || c.maxCol < c.minCol || c.maxCol > MAX_COL {
+			return .Err(XlsxError.New(.InvalidCellRef, "xlsx: invalid column width range"))
+		}
+		if c.width <= 0.0 || c.width > 255.0 {
+			return .Err(XlsxError.New(.InvalidFormat, "xlsx: column width must be in (0, 255]"))
+		}
+		sb.Append(#"<col min=""#)
+		sb.AppendI64(c.minCol)
+		sb.Append(#"" max=""#)
+		sb.AppendI64(c.maxCol)
+		sb.Append(#"" width=""#)
+		sb.AppendF64(c.width)
+		sb.Append(#"" customWidth="1"/>"#)
+		i += 1
+	}
+	sb.Append("</cols>")
+	.Ok(.())
+}
+
+fun AppendSheetMergesXml(sb: StringBuilder, merges: List[MergeRange]) -> Unit ! XlsxError {
+	if merges.Len() == 0 {
+		return .Ok(.())
+	}
+	sb.Append(#"<mergeCells count=""#)
+	sb.AppendI64(merges.Len())
+	sb.Append("\">")
+	var i: I64 = 0
+	for i < merges.Len() {
+		let m = merges[i]
+		if m.startRow < 1 || m.endRow < m.startRow || m.endRow > MAX_ROW || m.startCol < 1 ||
+				m.endCol < m.startCol || m.endCol > MAX_COL {
+			return .Err(XlsxError.New(.InvalidCellRef, "xlsx: invalid merge range"))
+		}
+		sb.Append(#"<mergeCell ref=""#)
+		AppendCellRef(sb, m.startRow, m.startCol)
+		sb.AppendByte(b':')
+		AppendCellRef(sb, m.endRow, m.endCol)
+		sb.Append(#""/>"#)
+		i += 1
+	}
+	sb.Append("</mergeCells>")
+	.Ok(.())
+}
+
+fun FindColonIndex(s: String) -> I64 {
+	var i: I64 = 0
+	for i < s.Len() {
+		if s.ByteAt(i) == b':' {
+			return i
+		}
+		i += 1
+	}
+	-1
+}

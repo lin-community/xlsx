@@ -320,6 +320,79 @@ fun ParseSheetXml(
 ) -> Sheet ! XlsxError {
 	let rootIdx = try RequireRoot(doc, "worksheet", "worksheet")
 	var out = Sheet.New(name)
+	let nodeLimit = doc.nodes.Len() + 1
+	// Parse optional <cols> column widths.
+	if let .Some(colsIdx) = FindChildElement(doc, rootIdx, "cols") {
+		if let .Some(colsNode) = doc.NodeAt(colsIdx) {
+			var cc = colsNode.firstChild
+			var cg: I64 = 0
+			for cc != xml.NO_NODE && cg < nodeLimit {
+				if let .Some(cn) = doc.NodeAt(cc) {
+					let nextC = cn.nextSibling
+					match cn.kind {
+						.Element => {
+							if IsLocalName(cn.name, "col") {
+								if let .Some(minStr) = doc.GetAttribute(cc, "min") {
+									if let .Some(maxStr) = doc.GetAttribute(cc, "max") {
+										if let .Some(wStr) = doc.GetAttribute(cc, "width") {
+											if let .Some(mn) = ParseUnsignedStrict(minStr) {
+												if let .Some(mx) = ParseUnsignedStrict(maxStr) {
+													if let .Some(wv) = F64.Parse(wStr) {
+														if mn >= 1 && mx >= mn && mx <= MAX_COL &&
+																wv > 0.0 && wv <= 255.0 {
+															_ = out.SetColRangeWidth(mn, mx, wv)
+														}
+													}
+												}
+											}
+										}
+									}
+								}
+							}
+						}
+						_ => {}
+					}
+					cc = nextC
+				} else {
+					cc = xml.NO_NODE
+				}
+				cg += 1
+			}
+		}
+	}
+	// Parse optional <mergeCells> merged ranges.
+	if let .Some(mergesIdx) = FindChildElement(doc, rootIdx, "mergeCells") {
+		if let .Some(mergesNode) = doc.NodeAt(mergesIdx) {
+			var mc = mergesNode.firstChild
+			var mg: I64 = 0
+			for mc != xml.NO_NODE && mg < nodeLimit {
+				if let .Some(mn) = doc.NodeAt(mc) {
+					let nextM = mn.nextSibling
+					match mn.kind {
+						.Element => {
+							if IsLocalName(mn.name, "mergeCell") {
+								if let .Some(refStr) = doc.GetAttribute(mc, "ref") {
+									let colonIdx = FindColonIndex(refStr)
+									if colonIdx > 0 && colonIdx + 1 < refStr.Len() {
+										if let .Ok(a) = ParseCellRef(refStr[0..colonIdx]) {
+											if let .Ok(b) = ParseCellRef(refStr[colonIdx + 1..refStr.Len()]) {
+												_ = out.MergeCells(a.row, a.col, b.row, b.col)
+											}
+										}
+									}
+								}
+							}
+						}
+						_ => {}
+					}
+					mc = nextM
+				} else {
+					mc = xml.NO_NODE
+				}
+				mg += 1
+			}
+		}
+	}
 	let sheetDataIdx = match FindChildElement(doc, rootIdx, "sheetData") {
 		.Some(v) => v
 		.None => return .Ok(out)
@@ -328,7 +401,6 @@ fun ParseSheetXml(
 		.Some(n) => n
 		.None => return .Ok(out)
 	}
-	let nodeLimit = doc.nodes.Len() + 1
 	var fallbackRow: I64 = 0
 	var rchild = sheetData.firstChild
 	var rguard: I64 = 0
@@ -399,6 +471,13 @@ fun ParseSheetXml(
 														.Empty => {}
 														_ => {
 															try out.Set(cellRow, cellCol, val)
+														}
+													}
+													if let .Some(sStr) = doc.GetAttribute(cchild, "s") {
+														if let .Some(sid) = ParseUnsignedStrict(sStr) {
+															if sid > 0 {
+																_ = out.SetStyle(cellRow, cellCol, sid)
+															}
 														}
 													}
 												}

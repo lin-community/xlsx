@@ -62,6 +62,7 @@ fun BuildContentTypesXml(sheetCount: I64) -> String {
 	sb.Append(#"<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>"#)
 	sb.Append(#"<Default Extension="xml" ContentType="application/xml"/>"#)
 	sb.Append(#"<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>"#)
+	sb.Append(#"<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>"#)
 	sb.Append(#"<Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/>"#)
 	var i: I64 = 0
 	for i < sheetCount {
@@ -122,6 +123,9 @@ fun BuildWorkbookRelsXml(sheetCount: I64) -> String {
 	sb.Append("<Relationship Id=\"rId")
 	sb.AppendI64(sheetCount + 1)
 	sb.Append(#"" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/>"#)
+	sb.Append("<Relationship Id=\"rId")
+	sb.AppendI64(sheetCount + 2)
+	sb.Append(#"" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>"#)
 	sb.Append("</Relationships>")
 	sb.Build()
 }
@@ -189,7 +193,9 @@ pub fun WriteWithLimits(wb: Workbook, limits: XlsxLimits) -> List[U8] ! XlsxErro
 		}
 		let sb = StringBuilder.WithCapacity(sheet.CellCount() * 32 + 256)
 		sb.Append(#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#)
-		sb.Append(#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>"#)
+		sb.Append(#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">"#)
+		try AppendSheetColsXml(sb, sheet.colWidths)
+		sb.Append("<sheetData>")
 		let rowKeys = sheet.rows.Keys()
 		rowKeys.Sort()
 		var ri: I64 = 0
@@ -215,6 +221,7 @@ pub fun WriteWithLimits(wb: Workbook, limits: XlsxLimits) -> List[U8] ! XlsxErro
 							.Some(v) => v
 							.None => .Empty
 						}
+						let sid = sheet.StyleAt(row, col)
 						match value {
 							.Empty => {}
 							.Str(s) => {
@@ -237,6 +244,10 @@ pub fun WriteWithLimits(wb: Workbook, limits: XlsxLimits) -> List[U8] ! XlsxErro
 								stringRefs += 1
 								sb.Append("<c r=\"")
 								AppendCellRef(sb, row, col)
+								if sid > 0 {
+									sb.Append(#"" s=""#)
+									sb.AppendI64(sid)
+								}
 								sb.Append(#"" t="s"><v>"#)
 								sb.AppendI64(idx)
 								sb.Append("</v></c>")
@@ -257,6 +268,10 @@ pub fun WriteWithLimits(wb: Workbook, limits: XlsxLimits) -> List[U8] ! XlsxErro
 								}
 								sb.Append("<c r=\"")
 								AppendCellRef(sb, row, col)
+								if sid > 0 {
+									sb.Append(#"" s=""#)
+									sb.AppendI64(sid)
+								}
 								sb.Append("\"><v>")
 								sb.AppendF64(v)
 								sb.Append("</v></c>")
@@ -271,6 +286,10 @@ pub fun WriteWithLimits(wb: Workbook, limits: XlsxLimits) -> List[U8] ! XlsxErro
 								}
 								sb.Append("<c r=\"")
 								AppendCellRef(sb, row, col)
+								if sid > 0 {
+									sb.Append(#"" s=""#)
+									sb.AppendI64(sid)
+								}
 								if b {
 									sb.Append(#"" t="b"><v>1</v></c>"#)
 								} else {
@@ -288,6 +307,10 @@ pub fun WriteWithLimits(wb: Workbook, limits: XlsxLimits) -> List[U8] ! XlsxErro
 								let esc = try EscapeTextChecked(f, "formula")
 								sb.Append("<c r=\"")
 								AppendCellRef(sb, row, col)
+								if sid > 0 {
+									sb.Append(#"" s=""#)
+									sb.AppendI64(sid)
+								}
 								sb.Append("\"><f>")
 								sb.Append(esc)
 								sb.Append("</f></c>")
@@ -301,7 +324,9 @@ pub fun WriteWithLimits(wb: Workbook, limits: XlsxLimits) -> List[U8] ! XlsxErro
 			}
 			ri += 1
 		}
-		sb.Append("</sheetData></worksheet>")
+		sb.Append("</sheetData>")
+		try AppendSheetMergesXml(sb, sheet.merges)
+		sb.Append("</worksheet>")
 		sheetXmls.Push(sb.Build())
 		si += 1
 	}
@@ -310,6 +335,7 @@ pub fun WriteWithLimits(wb: Workbook, limits: XlsxLimits) -> List[U8] ! XlsxErro
 	let rootRels = BuildRootRelsXml()
 	let workbookXml = try BuildWorkbookXml(wb)
 	let workbookRels = BuildWorkbookRelsXml(sheetCount)
+	let stylesXml = try BuildStylesXml(wb.styles)
 	let sharedXml = try BuildSharedStringsXml(shared, stringRefs)
 
 	var w = ZipWriter.New()
@@ -317,6 +343,7 @@ pub fun WriteWithLimits(wb: Workbook, limits: XlsxLimits) -> List[U8] ! XlsxErro
 	try AddEntry(var w, "_rels/.rels", rootRels)
 	try AddEntry(var w, "xl/workbook.xml", workbookXml)
 	try AddEntry(var w, "xl/_rels/workbook.xml.rels", workbookRels)
+	try AddEntry(var w, "xl/styles.xml", stylesXml)
 	try AddEntry(var w, "xl/sharedStrings.xml", sharedXml)
 	si = 0
 	for si < sheetCount {

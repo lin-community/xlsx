@@ -1,0 +1,254 @@
+//! Low-memory streaming `.xlsx` writer (`StreamWriter`) emitting inline strings and styles row-by-row
+//! directly into compressed ZIP worksheet entries without retaining a full cell DOM in memory.
+
+import core.math
+
+/// Low-memory forward-only streaming `.xlsx` writer supporting `xl/styles.xml`, column widths,
+/// merged cells, formulas, and optional OWASP formula-injection sanitization.
+pub struct StreamWriter {
+	limits: XlsxLimits
+	zip: ZipWriter
+	styles: List[CellStyle]
+	sheetNames: List[String]
+	activeSheetOpen: Bool
+	activeSheetXml: StringBuilder
+	activeMerges: List[MergeRange]
+	lastRowWritten: I64
+	totalCells: I64
+	sanitizeFormulas: Bool
+	finished: Bool
+}
+
+def StreamWriter {
+	/// Creates a streaming writer with default `XlsxLimits` and OWASP formula sanitization enabled.
+	pub fun New() -> StreamWriter {
+		StreamWriter.NewWithLimits(XlsxLimits.Default(), true)
+	}
+
+	/// Creates a streaming writer with explicit `limits` and `sanitizeFormulas` control.
+	pub fun NewWithLimits(limits: XlsxLimits, sanitizeFormulas: Bool) -> StreamWriter {
+		StreamWriter{
+			limits: limits
+			zip: ZipWriter.New()
+			styles: []
+			sheetNames: []
+			activeSheetOpen: false
+			activeSheetXml: StringBuilder.WithCapacity(0)
+			activeMerges: []
+			lastRowWritten: 0
+			totalCells: 0
+			sanitizeFormulas: sanitizeFormulas
+			finished: false
+		}
+	}
+
+	/// Registers a `CellStyle` for `xl/styles.xml` and returns its 1-based style index (`s="N"`).
+	pub fun AddStyle(var self, style: CellStyle) -> I64 ! XlsxError {
+		if self.finished {
+			return .Err(XlsxError.New(.InvalidFormat, "StreamWriter already finished"))
+		}
+		_ = try NormalizeStyleArgb(style.fontColor)
+		_ = try NormalizeStyleArgb(style.fillColor)
+		if style.fontSize <= 0.0 || style.fontSize > 409.0 {
+			return .Err(XlsxError.New(.InvalidFormat, "fontSize must be in (0, 409]"))
+		}
+		self.styles.Push(style)
+		.Ok(self.styles.Len())
+	}
+
+	/// Starts streaming a new worksheet with optional column widths and merged cell ranges.
+	pub fun BeginSheet(var self, name: String, cols: List[ColWidthSpec], merges: List[MergeRange]) -> Unit ! XlsxError {
+		if self.finished {
+			return .Err(XlsxError.New(.InvalidFormat, "StreamWriter already finished"))
+		}
+		if self.activeSheetOpen {
+			try self.EndSheet()
+		}
+		if name.Len() == 0 {
+			return .Err(XlsxError.New(.InvalidFormat, "sheet name must not be empty"))
+		}
+		if self.sheetNames.Len() >= self.limits.maxSheets {
+			return .Err(XlsxError.New(.LimitExceeded, "sheet count exceeds limit"))
+		}
+		let sb = StringBuilder.WithCapacity(4096)
+		sb.Append(#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#)
+		sb.Append(#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">"#)
+		try AppendSheetColsXml(sb, cols)
+		sb.Append("<sheetData>")
+		self.sheetNames.Push(name)
+		self.activeSheetXml = sb
+		self.activeMerges = merges
+		self.activeSheetOpen = true
+		self.lastRowWritten = 0
+		.Ok(.())
+	}
+
+	/// Streams one row (`rowNum` strictly increasing `1..MAX_ROW`) with default cell styles (`0`).
+	pub fun WriteRow(var self, rowNum: I64, values: List[CellValue]) -> Unit ! XlsxError {
+		let emptyStyles: List[I64] = []
+		self.WriteStyledRow(rowNum, values, emptyStyles)
+	}
+
+	/// Streams one row (`rowNum` strictly increasing) with per-column registered style IDs.
+	pub fun WriteStyledRow(var self, rowNum: I64, values: List[CellValue], styleIds: List[I64]) -> Unit ! XlsxError {
+		if !self.activeSheetOpen || self.finished {
+			return .Err(XlsxError.New(.InvalidFormat, "StreamWriter has no active open sheet"))
+		}
+		if rowNum < 1 || rowNum > MAX_ROW || rowNum <= self.lastRowWritten {
+			return .Err(XlsxError.New(.InvalidCellRef, "StreamWriter rowNum must be strictly increasing in 1..MAX_ROW"))
+		}
+		if values.Len() > MAX_COL {
+			return .Err(XlsxError.New(.InvalidCellRef, "row exceeds MAX_COL"))
+		}
+		let sb = self.activeSheetXml
+		sb.Append("<row r=\"")
+		sb.AppendI64(rowNum)
+		sb.Append("\">")
+		var c: I64 = 0
+		for c < values.Len() {
+			let col = c + 1
+			let sid = if c < styleIds.Len() { styleIds[c] } else { 0 }
+			if sid < 0 || sid > self.styles.Len() {
+				return .Err(XlsxError.New(.InvalidFormat, "styleId out of range"))
+			}
+			let val = values[c]
+			match val {
+				.Empty => {}
+				.Str(rawStr) => {
+					self.totalCells += 1
+					if self.totalCells > self.limits.maxCells {
+						return .Err(XlsxError.New(.LimitExceeded, "cell count exceeds limit"))
+					}
+					let s = if self.sanitizeFormulas {
+						SanitizeFormulaInjection(rawStr)
+					} else {
+						rawStr
+					}
+					let esc = try EscapeTextChecked(s, "inline string")
+					sb.Append("<c r=\"")
+					AppendCellRef(sb, rowNum, col)
+					if sid > 0 {
+						sb.Append(#"" s=""#)
+						sb.AppendI64(sid)
+					}
+					sb.Append(#"" t="inlineStr"><is><t"#)
+					if PreserveSpace(s) {
+						sb.Append(#" xml:space="preserve""#)
+					}
+					sb.Append(">")
+					sb.Append(esc)
+					sb.Append("</t></is></c>")
+				}
+				.Num(v) => {
+					self.totalCells += 1
+					if self.totalCells > self.limits.maxCells {
+						return .Err(XlsxError.New(.LimitExceeded, "cell count exceeds limit"))
+					}
+					if !math.IsFinite(v) {
+						return .Err(XlsxError.New(.InvalidNumber, "non-finite numeric cell"))
+					}
+					sb.Append("<c r=\"")
+					AppendCellRef(sb, rowNum, col)
+					if sid > 0 {
+						sb.Append(#"" s=""#)
+						sb.AppendI64(sid)
+					}
+					sb.Append("\"><v>")
+					sb.AppendF64(v)
+					sb.Append("</v></c>")
+				}
+				.Bool(b) => {
+					self.totalCells += 1
+					if self.totalCells > self.limits.maxCells {
+						return .Err(XlsxError.New(.LimitExceeded, "cell count exceeds limit"))
+					}
+					sb.Append("<c r=\"")
+					AppendCellRef(sb, rowNum, col)
+					if sid > 0 {
+						sb.Append(#"" s=""#)
+						sb.AppendI64(sid)
+					}
+					if b {
+						sb.Append(#"" t="b"><v>1</v></c>"#)
+					} else {
+						sb.Append(#"" t="b"><v>0</v></c>"#)
+					}
+				}
+				.Formula(f) => {
+					self.totalCells += 1
+					if self.totalCells > self.limits.maxCells {
+						return .Err(XlsxError.New(.LimitExceeded, "cell count exceeds limit"))
+					}
+					let esc = try EscapeTextChecked(f, "formula")
+					sb.Append("<c r=\"")
+					AppendCellRef(sb, rowNum, col)
+					if sid > 0 {
+						sb.Append(#"" s=""#)
+						sb.AppendI64(sid)
+					}
+					sb.Append("\"><f>")
+					sb.Append(esc)
+					sb.Append("</f></c>")
+				}
+			}
+			c += 1
+		}
+		sb.Append("</row>")
+		self.lastRowWritten = rowNum
+		.Ok(.())
+	}
+
+	/// Closes and compresses the current worksheet directly into the ZIP archive, freeing row XML memory.
+	pub fun EndSheet(var self) -> Unit ! XlsxError {
+		if !self.activeSheetOpen {
+			return .Ok(.())
+		}
+		let sb = self.activeSheetXml
+		sb.Append("</sheetData>")
+		try AppendSheetMergesXml(sb, self.activeMerges)
+		sb.Append("</worksheet>")
+		let xmlText = sb.Build()
+		let sheetIdx = self.sheetNames.Len() - 1
+		try AddEntry(var self.zip, SheetEntryPath(sheetIdx), xmlText)
+		self.activeSheetXml = StringBuilder.WithCapacity(0)
+		self.activeMerges = []
+		self.activeSheetOpen = false
+		.Ok(.())
+	}
+
+	/// Finalizes the `.xlsx` archive (`[Content_Types].xml`, `_rels`, `xl/workbook.xml`, `xl/styles.xml`, `xl/sharedStrings.xml`).
+	pub fun Finish(var self) -> List[U8] ! XlsxError {
+		if self.finished {
+			return .Err(XlsxError.New(.InvalidFormat, "StreamWriter already finished"))
+		}
+		if self.activeSheetOpen {
+			try self.EndSheet()
+		}
+		let sheetCount = self.sheetNames.Len()
+		if sheetCount == 0 {
+			return .Err(XlsxError.New(.InvalidFormat, "StreamWriter requires at least one sheet"))
+		}
+		var wbMeta = Workbook.New()
+		var i: I64 = 0
+		for i < sheetCount {
+			_ = try wbMeta.AddSheet(self.sheetNames[i])
+			i += 1
+		}
+		let contentTypes = BuildContentTypesXml(sheetCount)
+		let rootRels = BuildRootRelsXml()
+		let workbookXml = try BuildWorkbookXml(wbMeta)
+		let workbookRels = BuildWorkbookRelsXml(sheetCount)
+		let stylesXml = try BuildStylesXml(self.styles)
+		let emptyShared: List[String] = []
+		let sharedXml = try BuildSharedStringsXml(emptyShared, 0)
+
+		try AddEntry(var self.zip, "[Content_Types].xml", contentTypes)
+		try AddEntry(var self.zip, "_rels/.rels", rootRels)
+		try AddEntry(var self.zip, "xl/workbook.xml", workbookXml)
+		try AddEntry(var self.zip, "xl/_rels/workbook.xml.rels", workbookRels)
+		try AddEntry(var self.zip, "xl/styles.xml", stylesXml)
+		try AddEntry(var self.zip, "xl/sharedStrings.xml", sharedXml)
+		self.finished = true
+		self.zip.Finish()
+	}
+}
