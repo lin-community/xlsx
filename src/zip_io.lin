@@ -16,6 +16,7 @@ const ZIP_VER_DEFLATE: U16 = 20 as U16
 const ZIP_VER_MADE_BY: U16 = 20 as U16
 const ZIP_U32_MAX: I64 = 4294967295
 const ZIP_I64_MAX: I64 = 9223372036854775807
+const ZIP_MAX_ENTRIES: I64 = 16384
 
 fun ZipErr(msg: String) -> XlsxError {
 	XlsxError.New(.ZipError, msg)
@@ -146,6 +147,7 @@ struct ZipEntry {
 struct ZipArchive {
 	data: List[U8]
 	entries: List[ZipEntry]
+	cdOffset: I64
 }
 
 fun FindZipEocd(data: List[U8]) -> I64 ! XlsxError {
@@ -181,6 +183,9 @@ def ZipArchive {
 		if diskEntries != totalEntries {
 			return .Err(ZipErr("EOCD entry count mismatch"))
 		}
+		if totalEntries > ZIP_MAX_ENTRIES {
+			return .Err(ZipLimit("archive entry count exceeds ZIP_MAX_ENTRIES"))
+		}
 		let cdSize = ZipReadU32LE(data, eocdOff + 12) as I64
 		let cdOffset = ZipReadU32LE(data, eocdOff + 16) as I64
 		if cdOffset < 0 || cdSize < 0 || cdOffset + cdSize > eocdOff {
@@ -194,6 +199,7 @@ def ZipArchive {
 			maxBySize
 		}
 		let entries = List[ZipEntry].WithCapacity(cap)
+		let seen: Map[String, Bool] = [:]
 		var cur = cdOffset
 		let cdEnd = cdOffset + cdSize
 		var idx: I64 = 0
@@ -225,7 +231,16 @@ def ZipArchive {
 				return .Err(ZipUnsafe("symlink ZIP entries are not allowed"))
 			}
 			let name = ZipSliceString(data, cur + 46, nameLen)
-			_ = try ValidateZipEntryName(name)
+			let normalized = try ValidateZipEntryName(name)
+			match seen.Get(normalized) {
+				.Some(_) => return .Err(ZipErr("duplicate ZIP entry: " + normalized))
+				.None => {
+					seen.Set(normalized, true)
+				}
+			}
+			if localOff as I64 >= cdOffset {
+				return .Err(ZipErr("local header offset overlaps central directory: " + name))
+			}
 			entries.Push(ZipEntry{
 				name: name
 				method: method
@@ -242,7 +257,7 @@ def ZipArchive {
 		if cur != cdEnd {
 			return .Err(ZipErr("central directory size does not match entries"))
 		}
-		.Ok(ZipArchive{ data: data; entries: entries })
+		.Ok(ZipArchive{ data: data; entries: entries; cdOffset: cdOffset })
 	}
 
 	fun Entries(self) -> List[ZipEntry] {
@@ -287,7 +302,7 @@ def ZipArchive {
 			return .Err(ZipLimit("entry exceeds uncompressed limit: " + entry.name))
 		}
 		let lfhOff = entry.localHeaderOffset as I64
-		if lfhOff < 0 || lfhOff + 30 > self.data.Len() {
+		if lfhOff < 0 || lfhOff + 30 > self.cdOffset {
 			return .Err(ZipErr("local file header out of bounds"))
 		}
 		if ZipReadU32LE(self.data, lfhOff) != ZIP_SIG_LOCAL_FILE {
@@ -319,7 +334,7 @@ def ZipArchive {
 			}
 		}
 		let compSize = entry.compressedSize as I64
-		if compSize < 0 || dataOff + compSize > self.data.Len() {
+		if compSize < 0 || dataOff + compSize > self.cdOffset {
 			return .Err(ZipErr("compressed payload out of bounds"))
 		}
 		if entry.method == ZIP_METHOD_STORE && compSize != expectedSize {

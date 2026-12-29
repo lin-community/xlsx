@@ -336,3 +336,34 @@ fun TestUnsafePathsAndInvalidArchivesRejected(t: ^testing.Test) {
 	ExpectXlsxErrKind(t, WriteWithLimits(Workbook.New(), XlsxLimits.Default()), .InvalidFormat, "empty workbook write")
 	t.Assert(ok.Len() > 0, "baseline bytes")
 }
+
+@Test
+fun TestDuplicateZipEntriesAndCrossPartXxeRejected(t: ^testing.Test) {
+	// 1. Duplicate ZIP entry names in central directory are rejected (anti-smuggling).
+	var dupW = ZipWriter.New()
+	t.AssertOk(dupW.AddText("[Content_Types].xml", MinimalContentTypes(), ZIP_METHOD_STORE))
+	t.AssertOk(dupW.AddText("[Content_Types].xml", MinimalContentTypes(), ZIP_METHOD_STORE))
+	let dupZip = t.AssertOk(dupW.Finish())
+	ExpectXlsxErrKind(t, Read(dupZip), .ZipError, "duplicate ZIP entry rejected")
+
+	// 2. XXE payloads in workbook.xml, workbook.xml.rels, and sheet1.xml are all rejected.
+	let xxeWb = #"<?xml version="1.0"?><!DOCTYPE workbook [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheets><sheet name="&xxe;" sheetId="1" r:id="rId1"/></sheets></workbook>"#
+	let okSheet = #"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData/></worksheet>"#
+	let okShared = #"<?xml version="1.0"?><sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="0" uniqueCount="0"/>"#
+	var wbXxe = ZipWriter.New()
+	t.AssertOk(wbXxe.AddText("[Content_Types].xml", MinimalContentTypes(), ZIP_METHOD_DEFLATE))
+	t.AssertOk(wbXxe.AddText("_rels/.rels", MinimalRootRels(), ZIP_METHOD_DEFLATE))
+	t.AssertOk(wbXxe.AddText("xl/workbook.xml", xxeWb, ZIP_METHOD_DEFLATE))
+	t.AssertOk(wbXxe.AddText("xl/_rels/workbook.xml.rels", MinimalWorkbookRels(), ZIP_METHOD_DEFLATE))
+	t.AssertOk(wbXxe.AddText("xl/sharedStrings.xml", okShared, ZIP_METHOD_DEFLATE))
+	t.AssertOk(wbXxe.AddText("xl/worksheets/sheet1.xml", okSheet, ZIP_METHOD_DEFLATE))
+	ExpectXlsxErrKind(t, Read(t.AssertOk(wbXxe.Finish())), .UnsupportedEntity, "XXE in workbook.xml rejected")
+
+	let xxeSheet = #"<?xml version="1.0"?><!DOCTYPE worksheet [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>&xxe;</t></is></c></row></sheetData></worksheet>"#
+	ExpectXlsxErrKind(
+		t,
+		Read(t.AssertOk(BuildMinimalXlsx(okShared, xxeSheet))),
+		.UnsupportedEntity,
+		"XXE in sheet1.xml rejected",
+	)
+}

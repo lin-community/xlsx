@@ -1,11 +1,9 @@
-//! Layer 3 concurrency test kept first in test order to avoid cross-test heap-churn false positives.
+//! Layer 3 concurrency stress test verifying shared-bytes concurrent reads under `--race`.
 
 @file:When(BuildTarget.IS_TEST)
 
 import std.testing
 
-// WORKAROUND(lin): see LIN_ISSUES.md #ISSUE-054 / #ISSUE-061 (keep per-worker heap churn
-// bounded under 0.20.2's race detector so GC address recycling does not report stale shadows).
 fun StressWorkerRead(bytes: List[U8], workerId: I64, iterations: I64) -> Bool {
 	var ok = true
 	var iter: I64 = 0
@@ -61,8 +59,8 @@ fun TestStressConcurrentReadsSameBytes(t: ^testing.Test) {
 
 	let tasks: List[Task[Bool]] = []
 	var w: I64 = 0
-	for w < 4 {
-		tasks.Push(spawn StressWorkerRead(bytes, w, 4))
+	for w < 6 {
+		tasks.Push(spawn StressWorkerRead(bytes, w, 6))
 		w += 1
 	}
 	var joined: I64 = 0
@@ -74,5 +72,5 @@ fun TestStressConcurrentReadsSameBytes(t: ^testing.Test) {
 		}
 		joined += 1
 	}
-	t.Assert(allOk, "all 4 coroutines read the shared xlsx bytes correctly")
+	t.Assert(allOk, "all 6 coroutines read the shared xlsx bytes correctly")
 }
