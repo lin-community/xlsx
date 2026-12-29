@@ -1,14 +1,23 @@
 # xlsx
 
-纯 Lin 实现的 OOXML `.xlsx` 读写库：稀疏单元格存储、sharedStrings 去重、有界 ZIP 解压与防 XXE XML 解析，面向 [Lin](https://github.com/linlang-dev/lin) 编程语言。
+[English](README.md) | 简体中文
 
-[English](README.md) | [简体中文](#简体中文)
+纯 Lin 实现的 OOXML `.xlsx` 读写库：支持样式（`xl/styles.xml`）、列宽、合并单元格、OWASP 公式注入防护、`StreamWriter` 流式写出、稀疏单元格存储、sharedStrings 去重、有界 ZIP 解压与防 XXE XML 解析，面向 [Lin](https://github.com/linlang-dev/lin)（`>= 0.22.0`）编程语言。
 
 ---
 
 ## 简体中文
 
+### 环境要求
+
+- **Lin**：`>= 0.22.0`
+- **依赖**：`"lin-community/gzip" = ">=0.3.0"`、`"lin-community/xml" = ">=0.1.0"`
+
 ### 特性
+
+- **样式、列宽与合并单元格（`src/styles.lin`）**：生成 `xl/styles.xml`，支持 `CellStyle`、`BorderStyle`、`HorizontalAlign`、`VerticalAlign`、`NormalizeStyleArgb`、`ColWidthSpec` 与 `MergeRange`。
+- **流式写出（`src/stream_writer.lin`）**：提供 `StreamWriter`（`New`、`NewWithLimits`、`AddStyle`、`BeginSheet`、`WriteRow`、`WriteStyledRow`、`EndSheet`、`Finish`），适合低开销顺序导出。
+- **OWASP 公式注入防护**：`SanitizeFormulaInjection` 可在启用时转义不可信的公式触发前缀字符（`=`、`+`、`-`、`@`）。
 
 - **标准 OOXML 读写**：写出/读取 `[Content_Types].xml`、`_rels/.rels`、`xl/workbook.xml`、`xl/_rels/workbook.xml.rels`、`xl/sharedStrings.xml` 与 `xl/worksheets/sheet*.xml`；通过关系文件解析多工作表、表名与工作表路径。
 - **单元格值**：`CellValue { Empty, Str(String), Num(F64), Bool(Bool), Formula(String) }`；写出 sharedStrings、数值、布尔与 `<f>` 公式文本；读取 sharedStrings、`inlineStr`（含富文本 run，跳过 `<rPh>` 注音 run）、数值、布尔、字符串公式结果（`t="str"`）、公式与空单元格。
@@ -22,14 +31,14 @@
 
 ```toml
 [dependencies]
-"lin-community/xlsx" = ">=0.1.0"
+"lin-community/xlsx" = "0.1.3"
 ```
 
 ```bash
 lin fetch
 ```
 
-本包在 `lin.toml` 中声明的纯 Lin 直接依赖为 `"lin-community/gzip" = ">=0.2.4"` 与 `"lin-community/xml" = ">=0.1.0"`（已在 `lin.lock` 中锁定官方索引版本）。
+本包在 `lin.toml` 中声明的纯 Lin 直接依赖为 `"lin-community/gzip" = ">=0.3.0"` 与 `"lin-community/xml" = ">=0.1.0"`（已在 `lin.lock` 中锁定官方索引版本）。
 
 ### 快速开始
 
@@ -89,7 +98,9 @@ pub fun Demo() {
 
 ### 性能基线（Performance Baselines）
 
-在隔离官方 **Lin 0.20.2**（`aarch64-macos`）上于 2026-12-23 实测，命令 `lin bench . --samples 5 --time 200ms`（不绕过任何校验；每个基准轮转 4 份确定性样本，真实结果经 `b.Keep` 与累计 sink 消费）：
+最新流式写出参考基线（`aarch64-macos`）：`BenchStreamWriter1000Rows6Cols` `6.9 ms`（`2.3 MB`）。
+
+历史 DOM 基线（于 2026-12-23 在隔离 **Lin 0.20.2**、`aarch64-macos` 上以 `lin bench . --samples 5 --time 200ms` 实测，不绕过任何校验）：
 
 | 基准 | 中位数 | ± | B/op | allocs/op |
 |---|---:|---:|---:|---:|
@@ -114,7 +125,7 @@ pub fun Demo() {
 ### 已知限制（Known Limitations）
 
 - **内置 ZIP 范围（`src/zip_io.lin`）**：支持 OOXML 所需的 Store（method 0）与 Deflate（method 8）无加密 ZIP32 条目，复用已入索引的纯 Lin `gzip >= 0.2.4` 与 `xml >= 0.1.0`（已提交 `lin.lock`）；加密条目、多卷归档与 ZIP64 扩展会被拒绝。
-- **不支持图表、VBA/宏、条件格式、样式/主题编辑、公式求值、旧版二进制 `.xls`**：不建模样式（`s` 属性）、图表部件与公式缓存结果；仅保留公式文本，工作簿以默认样式打开。
+- **不支持图表、VBA/宏、条件格式、公式求值、旧版二进制 `.xls`**：已通过 `src/styles.lin` 与 `StreamWriter` 支持样式（`xl/styles.xml`）、列宽与合并单元格；不建模图表部件与公式缓存结果，仅原样保留公式文本。
 - **读写范围**：写出端始终使用 sharedStrings（不生成 `inlineStr`）；读取端两者都支持。富文本格式被扁平化为拼接纯文本，跳过注音 `<rPh>`。不支持 XLSB 或加密 OOXML。
 - **数值精度**：数值通过 Lin `0.20.2` 的 `AppendF64` 格式化，仅输出 15 位有效数字；超过 15 位有效数字的值可能无法逐位精确往返。15 位有效数字内的十进制值（测试矩阵使用精确的四分之一/分位值）可精确往返。NaN/Infinity 以 `.InvalidNumber` 拒绝。
 - **坐标/格式严格性**：仅接受 1-based 大写 A1 引用（拒绝 `a1`、`$A$1`、前导零行号）；行号 > `1048576`、列号 > `16384`（`XFD`）均拒绝。

@@ -1,14 +1,23 @@
 # xlsx
 
-Pure-Lin OOXML `.xlsx` reader and writer with sparse cell storage, sharedStrings deduplication, bounded ZIP decompression, and XXE-safe XML parsing for the [Lin](https://github.com/linlang-dev/lin) programming language.
+English | [简体中文](README.zh-CN.md)
 
-[English](#english) | [简体中文](README.zh-CN.md)
+Pure-Lin OOXML `.xlsx` reader and writer with styles (`xl/styles.xml`), column widths, merged cells, OWASP formula-injection guard, `StreamWriter`, sparse cell storage, sharedStrings deduplication, bounded ZIP decompression, and XXE-safe XML parsing for [Lin](https://github.com/linlang-dev/lin) (`>= 0.22.0`).
 
 ---
 
 ## English
 
+### Requirements
+
+- **Lin**: `>= 0.22.0`
+- **Dependencies**: `"lin-community/gzip" = ">=0.3.0"`, `"lin-community/xml" = ">=0.1.0"`
+
 ### Features
+
+- **Styles, Column Widths & Merged Cells (`src/styles.lin`)**: generates `xl/styles.xml` with `CellStyle`, `BorderStyle`, `HorizontalAlign`, `VerticalAlign`, `NormalizeStyleArgb`, `ColWidthSpec`, and `MergeRange`.
+- **Streaming Export (`src/stream_writer.lin`)**: `StreamWriter` (`New`, `NewWithLimits`, `AddStyle`, `BeginSheet`, `WriteRow`, `WriteStyledRow`, `EndSheet`, `Finish`) for low-overhead sequential worksheet generation.
+- **OWASP Formula Guard**: `SanitizeFormulaInjection` neutralizes untrusted leading formula trigger characters (`=`, `+`, `-`, `@`) when enabled.
 
 - **Standard OOXML read/write**: emits/reads `[Content_Types].xml`, `_rels/.rels`, `xl/workbook.xml`, `xl/_rels/workbook.xml.rels`, `xl/sharedStrings.xml`, and `xl/worksheets/sheet*.xml`; multiple worksheets, `sheet` names, and workbook relationships are resolved through the relationship files.
 - **Cell values**: `CellValue { Empty, Str(String), Num(F64), Bool(Bool), Formula(String) }`; writes shared strings, numeric values, booleans, and `<f>` formula text; reads shared strings, `inlineStr` (including rich-text runs, skipping `<rPh>` phonetic runs), numeric, boolean, string-formula (`t="str"`), formula, and empty cells.
@@ -22,14 +31,14 @@ Pure-Lin OOXML `.xlsx` reader and writer with sparse cell storage, sharedStrings
 
 ```toml
 [dependencies]
-"lin-community/xlsx" = ">=0.1.0"
+"lin-community/xlsx" = "0.1.3"
 ```
 
 ```bash
 lin fetch
 ```
 
-Direct pure-Lin package dependencies declared in `lin.toml`: `"lin-community/gzip" = ">=0.2.4"` and `"lin-community/xml" = ">=0.1.0"` (locked in `lin.lock` from the official registry).
+Direct pure-Lin package dependencies declared in `lin.toml`: `"lin-community/gzip" = ">=0.3.0"` and `"lin-community/xml" = ">=0.1.0"` (locked in `lin.lock` from the official registry).
 
 ### Quick Start
 
@@ -89,7 +98,9 @@ pub fun Demo() {
 
 ### Performance Baselines
 
-Measured on 2026-12-23 with isolated official **Lin 0.20.2** (`aarch64-macos`), `lin bench . --samples 5 --time 200ms` (no validation bypassed; 4 rotating deterministic samples per benchmark, real results consumed by `b.Keep` and an accumulating sink):
+Latest recorded streaming baseline (`aarch64-macos`): `BenchStreamWriter1000Rows6Cols` `6.9 ms` (`2.3 MB`).
+
+Historical DOM baseline (measured on 2026-12-23 with isolated **Lin 0.20.2**, `aarch64-macos`, `lin bench . --samples 5 --time 200ms`, no validation bypassed):
 
 | Benchmark | Median | ± | B/op | allocs/op |
 |---|---:|---:|---:|---:|
@@ -114,7 +125,7 @@ Honest bottleneck analysis (no benchmark-specific shortcuts, no validation bypas
 ### Known Limitations
 
 - **Built-in ZIP scope (`src/zip_io.lin`)**: supports standard OOXML Store (method 0) and Deflate (method 8) unencrypted ZIP32 entries backed by indexed pure-Lin `gzip >= 0.2.4` and `xml >= 0.1.0` (`lin.lock` committed); encrypted entries, multi-disk archives, and ZIP64 extensions are rejected.
-- **No charts, VBA/macros, conditional formats, style/theme editing, formula evaluation, or legacy binary `.xls`**: styles (`s` attributes), chart parts, and calculation results are not modeled; only formula text is preserved. Workbook opens with default styling.
+- **No charts, VBA/macros, conditional formats, formula evaluation, or legacy binary `.xls`**: styles (`xl/styles.xml`), column widths, and merged cells are supported via `src/styles.lin` and `StreamWriter`; chart parts and calculation results are not modeled, and formula text is preserved verbatim without evaluation.
 - **Writer/reader surface**: writer always emits sharedStrings (never `inlineStr`); reader supports both. Rich text formatting is flattened to plain concatenated text, and phonetic `<rPh>` runs are skipped. No XLSB or encrypted OOXML.
 - **Numeric precision**: numeric cells are formatted through Lin `0.20.2` `AppendF64`, which emits 15 significant digits; values requiring more than 15 significant digits may not round-trip bit-exactly. Decimal values within 15 significant digits (the test matrix uses exact quarter/cent values) round-trip exactly. NaN/Infinity are rejected with `.InvalidNumber`.
 - **Coordinate/format strictness**: references are 1-based uppercase A1 only (`a1`, `$A$1`, leading-zero rows are rejected); rows > `1048576` and columns > `16384` (`XFD`) are rejected.
