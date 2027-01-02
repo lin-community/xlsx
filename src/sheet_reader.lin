@@ -1,267 +1,7 @@
-//! Worksheet, sharedStrings, workbook, and relationship XML parsing for XLSX reading.
+//! Streaming zero-DOM worksheet XML (`xl/worksheets/sheet*.xml`) parser.
 
 import core.math
 import xml
-
-const MAX_SHARED_STRINGS: I64 = 1000000
-const MAX_RELATIONSHIPS: I64 = 4096
-
-struct SheetRef {
-	name: String
-	relId: String
-}
-
-struct RelSet {
-	byId: Map[String, String]
-	hasShared: Bool
-	sharedTarget: String
-}
-
-/// Streaming zero-DOM parser for `xl/sharedStrings.xml` using `xml.XmlSliceReader`.
-/// Upholds full XML 1.0 well-formedness, no-DTD/XXE, `XlsxLimits`, rich-text `<r><t>` concatenation,
-/// and `<rPh>` phonetic-run exclusion.
-fun ParseSharedStringsBytes(bytes: List[U8], limits: XlsxLimits) -> List[String] ! XlsxError {
-	let xmlLimits = xml.XmlLimits.New(128, 256, limits.maxEntryBytes)
-	var reader = xml.XmlSliceReader.NewWith(SliceAfterUtf8Bom(bytes), xmlLimits)
-	let out = List[String].WithCapacity(64)
-	let siBuf = List[U8].WithCapacity(64)
-	var seenRoot = false
-	var inSi = false
-	var rPhDepth: I64 = 0
-	var tDepth: I64 = 0
-	for true {
-		let tok = match reader.Next() {
-			.Ok(t) => t
-			.Err(e) => return .Err(MapXmlError(e, "xl/sharedStrings.xml"))
-		}
-		match tok.kind {
-			.Eof => break
-			.StartElement => {
-				let depth = reader.Depth()
-				if depth == 1 {
-					if !SliceIsLocalName(tok.name, "sst") {
-						return .Err(XlsxError.New(.InvalidFormat, "sharedStrings: expected <sst> root"))
-					}
-					seenRoot = true
-				} else if depth == 2 && SliceIsLocalName(tok.name, "si") {
-					if out.Len() >= MAX_SHARED_STRINGS {
-						return .Err(XlsxError.New(.LimitExceeded, "shared string table exceeds internal limit"))
-					}
-					inSi = true
-					siBuf.Clear()
-					rPhDepth = 0
-					tDepth = 0
-				} else if inSi && rPhDepth == 0 {
-					if SliceIsLocalName(tok.name, "rPh") {
-						rPhDepth = depth
-					} else if tDepth == 0 && SliceIsLocalName(tok.name, "t") {
-						tDepth = depth
-					}
-				}
-			}
-			.Text => {
-				if inSi && rPhDepth == 0 && tDepth > 0 && tok.value.Len() > 0 {
-					siBuf.AppendSlice(tok.value)
-				}
-			}
-			.Cdata => {
-				if inSi && rPhDepth == 0 && tDepth > 0 && tok.value.Len() > 0 {
-					siBuf.AppendSlice(tok.value)
-				}
-			}
-			.EndElement => {
-				let closedDepth = reader.Depth() + 1
-				if inSi {
-					if rPhDepth > 0 && closedDepth == rPhDepth {
-						rPhDepth = 0
-					} else if tDepth > 0 && closedDepth == tDepth {
-						tDepth = 0
-					} else if closedDepth == 2 {
-						out.Push(String.FromBytes(siBuf.AsSlice()))
-						inSi = false
-					}
-				}
-			}
-			_ => {}
-		}
-	}
-	if !seenRoot {
-		return .Err(XlsxError.New(.InvalidFormat, "sharedStrings: document has no root element"))
-	}
-	.Ok(out)
-}
-
-fun ParseWorkbookXml(doc: xml.XmlDoc) -> List[SheetRef] ! XlsxError {
-	let rootIdx = try RequireRoot(doc, "workbook", "xl/workbook.xml")
-	let sheetsIdx = match FindChildElement(doc, rootIdx, "sheets") {
-		.Some(v) => v
-		.None => return .Err(XlsxError.New(.InvalidFormat, "workbook.xml has no <sheets> element"))
-	}
-	let sheetsNode = match doc.NodeAt(sheetsIdx) {
-		.Some(n) => n
-		.None => return .Err(XlsxError.New(.InvalidFormat, "sheets node out of range"))
-	}
-	let out: List[SheetRef] = []
-	var c = sheetsNode.firstChild
-	var guard: I64 = 0
-	let limit = doc.nodes.Len() + 1
-	for c != xml.NO_NODE && guard < limit {
-		match doc.NodeAt(c) {
-			.Some(child) => {
-				let next = child.nextSibling
-				match child.kind {
-					.Element => {
-						if IsLocalName(child.name, "sheet") {
-							let name = match doc.GetAttribute(c, "name") {
-								.Some(v) => v
-								.None => ""
-							}
-							if name.Len() == 0 {
-								return .Err(XlsxError.New(.InvalidFormat, "workbook sheet has empty name"))
-							}
-							var relId = ""
-							match GetAttrLocal(doc, c, "id") {
-								.Some(v) => {
-									relId = v
-								}
-								.None => {}
-							}
-							out.Push(SheetRef{ name: name; relId: relId })
-						}
-					}
-					_ => {}
-				}
-				c = next
-			}
-			.None => {
-				c = xml.NO_NODE
-			}
-		}
-		guard += 1
-	}
-	if out.Len() == 0 {
-		return .Err(XlsxError.New(.InvalidFormat, "workbook.xml declares no sheets"))
-	}
-	.Ok(out)
-}
-
-fun ParseRelsXml(doc: xml.XmlDoc) -> RelSet ! XlsxError {
-	let rootIdx = try RequireRoot(doc, "Relationships", "workbook.xml.rels")
-	let root = match doc.NodeAt(rootIdx) {
-		.Some(n) => n
-		.None => return .Err(XlsxError.New(.InvalidFormat, "Relationships root out of range"))
-	}
-	let byId: Map[String, String] = [:]
-	var hasShared = false
-	var sharedTarget = ""
-	var count: I64 = 0
-	var c = root.firstChild
-	var guard: I64 = 0
-	let limit = doc.nodes.Len() + 1
-	for c != xml.NO_NODE && guard < limit {
-		match doc.NodeAt(c) {
-			.Some(child) => {
-				let next = child.nextSibling
-				match child.kind {
-					.Element => {
-						if IsLocalName(child.name, "Relationship") {
-							count += 1
-							if count > MAX_RELATIONSHIPS {
-								return .Err(XlsxError.New(.LimitExceeded, "relationship count exceeds internal limit"))
-							}
-							let id = match doc.GetAttribute(c, "Id") {
-								.Some(v) => v
-								.None => ""
-							}
-							let target = match doc.GetAttribute(c, "Target") {
-								.Some(v) => v
-								.None => ""
-							}
-							let relType = match doc.GetAttribute(c, "Type") {
-								.Some(v) => v
-								.None => ""
-							}
-							let mode = match doc.GetAttribute(c, "TargetMode") {
-								.Some(v) => v
-								.None => ""
-							}
-							if id.Len() > 0 && target.Len() > 0 && mode != "External" {
-								byId.Set(id, target)
-								if relType.EndsWith("/sharedStrings") {
-									hasShared = true
-									sharedTarget = target
-								}
-							}
-						}
-					}
-					_ => {}
-				}
-				c = next
-			}
-			.None => {
-				c = xml.NO_NODE
-			}
-		}
-		guard += 1
-	}
-	.Ok(RelSet{ byId: byId; hasShared: hasShared; sharedTarget: sharedTarget })
-}
-
-fun ResolveTarget(baseDir: String, target: String) -> String ! XlsxError {
-	if target.Len() == 0 {
-		return .Err(XlsxError.New(.InvalidFormat, "empty relationship target"))
-	}
-	let tb = target.Bytes()
-	var k: I64 = 0
-	for k < tb.Len() {
-		let b = tb[k]
-		if b == 0 || b == b'\\' {
-			return .Err(XlsxError.New(.UnsafePath, "forbidden relationship target: " + target))
-		}
-		k += 1
-	}
-	let absolute = tb[0] == b'/'
-	var rel = target
-	if absolute {
-		rel = String.FromBytes(tb[1..tb.Len()])
-	}
-	if rel.Len() == 0 {
-		return .Err(XlsxError.New(.UnsafePath, "forbidden relationship target: " + target))
-	}
-	var combined = rel
-	if !absolute && baseDir.Len() > 0 {
-		combined = baseDir + "/" + rel
-	}
-	ValidateZipEntryName(combined)
-}
-
-@Inline
-fun ClassifyCellTypeSlice(v: Slice[U8]) -> I64 {
-	let n = v.Len()
-	if n == 0 {
-		return 0
-	}
-	if n == 1 {
-		let b = v[0]
-		if b == b'n' {
-			return 1
-		}
-		if b == b's' {
-			return 2
-		}
-		if b == b'b' {
-			return 3
-		}
-		return 6
-	}
-	if n == 3 && v[0] == b's' && v[1] == b't' && v[2] == b'r' {
-		return 4
-	}
-	if SliceEqAscii(v, "inlineStr") {
-		return 5
-	}
-	6
-}
 
 /// Streaming zero-DOM parser for worksheet XML (`xl/worksheets/sheet*.xml`) using `xml.XmlSliceReader`.
 /// Avoids allocating DOM nodes and intermediate strings for coordinates, types, styles, numbers,
@@ -325,8 +65,8 @@ fun ParseSheetBytes(
 	var cellRphDepth: I64 = 0
 	var cellTDepth: I64 = 0
 	let cellValBuf = List[U8].WithCapacity(64)
-	let cellFormulaBuf = List[U8].WithCapacity(64)
-	let cellInlineBuf = List[U8].WithCapacity(64)
+	let cellFormulaBuf = List[U8].New()
+	let cellInlineBuf = List[U8].New()
 
 	var cachedRowNum: I64 = -1
 	var cachedRowMap: Map[I64, CellValue] = [:]
@@ -489,10 +229,8 @@ fun ParseSheetBytes(
 			.StartElementEnd => {
 				if inCellStart {
 					inCellStart = false
-					if !hasRef {
-						if cellCol < 1 || cellCol > MAX_COL {
-							return .Err(XlsxError.New(.InvalidCellRef, "cell column out of range: " + cellCol.ToString()))
-						}
+					if !hasRef && (cellCol < 1 || cellCol > MAX_COL) {
+						return .Err(XlsxError.New(.InvalidCellRef, "cell column out of range: " + cellCol.ToString()))
 					}
 					nextCol = cellCol
 					cellCounter[0] += 1
@@ -503,28 +241,16 @@ fun ParseSheetBytes(
 					inRowStart = false
 				} else if inColStart {
 					inColStart = false
-					if hasColMin && hasColMax && hasColWidth {
-						if colMin >= 1 && colMax >= colMin && colMax <= MAX_COL &&
-								colWidth > 0.0 && colWidth <= 255.0 {
-							_ = out.SetColRangeWidth(colMin, colMax, colWidth)
-						}
+					if hasColMin && hasColMax && hasColWidth && colMin >= 1 &&
+							colMax >= colMin && colMax <= MAX_COL && colWidth > 0.0 &&
+							colWidth <= 255.0 {
+						_ = out.SetColRangeWidth(colMin, colMax, colWidth)
 					}
 				} else if inMergeStart {
 					inMergeStart = false
 				}
 			}
-			.Text => {
-				if inCell && cellSub != 0 && tok.value.Len() > 0 {
-					if cellSub == 2 {
-						cellValBuf.AppendSlice(tok.value)
-					} else if cellSub == 1 {
-						cellFormulaBuf.AppendSlice(tok.value)
-					} else if cellSub == 3 && cellRphDepth == 0 && cellTDepth > 0 {
-						cellInlineBuf.AppendSlice(tok.value)
-					}
-				}
-			}
-			.Cdata => {
+			.Text | .Cdata => {
 				if inCell && cellSub != 0 && tok.value.Len() > 0 {
 					if cellSub == 2 {
 						cellValBuf.AppendSlice(tok.value)
@@ -539,8 +265,9 @@ fun ParseSheetBytes(
 				let closedDepth = reader.Depth() + 1
 				if inCell {
 					if closedDepth == 4 {
-						let val = if formulaPresent {
-							CellValue.Formula(String.FromBytes(cellFormulaBuf.AsSlice()))
+						var val: CellValue = CellValue.Empty
+						if formulaPresent {
+							val = CellValue.Formula(String.FromBytes(cellFormulaBuf.AsSlice()))
 						} else if cellTypeCode == 2 {
 							if !valuePresent {
 								return .Err(XlsxError.New(.InvalidSharedStringIndex, "shared string cell has no <v> index"))
@@ -559,18 +286,14 @@ fun ParseSheetBytes(
 									"shared string index out of range: " + idx.ToString(),
 								))
 							}
-							CellValue.Str(shared[idx])
+							val = CellValue.Str(shared[idx])
 						} else if cellTypeCode == 5 {
-							if !inlinePresent {
-								CellValue.Empty
-							} else {
-								CellValue.Str(String.FromBytes(cellInlineBuf.AsSlice()))
+							if inlinePresent {
+								val = CellValue.Str(String.FromBytes(cellInlineBuf.AsSlice()))
 							}
 						} else if cellTypeCode == 4 {
-							if !valuePresent {
-								CellValue.Empty
-							} else {
-								CellValue.Str(String.FromBytes(cellValBuf.AsSlice()))
+							if valuePresent {
+								val = CellValue.Str(String.FromBytes(cellValBuf.AsSlice()))
 							}
 						} else if cellTypeCode == 3 {
 							if !valuePresent {
@@ -578,14 +301,14 @@ fun ParseSheetBytes(
 							}
 							let vSlice = cellValBuf.AsSlice()
 							match SliceTrimmedBool(vSlice) {
-								.Some(bv) => CellValue.Bool(bv)
+								.Some(bv) => {
+									val = CellValue.Bool(bv)
+								}
 								.None => return .Err(XlsxError.New(.InvalidFormat, "invalid boolean cell value: " + String.FromBytes(vSlice)))
 							}
 						} else if cellTypeCode == 6 {
 							return .Err(XlsxError.New(.UnsupportedCellType, "unsupported cell type: " + cellTypeOther))
-						} else if !valuePresent || cellValBuf.Len() == 0 {
-							CellValue.Empty
-						} else {
+						} else if valuePresent && cellValBuf.Len() > 0 {
 							let vSlice = cellValBuf.AsSlice()
 							match ParseFastCellNumberSlice(vSlice) {
 								.Some(num) => {
@@ -595,12 +318,10 @@ fun ParseSheetBytes(
 											"non-finite numeric cell value: " + String.FromBytes(vSlice),
 										))
 									}
-									CellValue.Num(num)
+									val = CellValue.Num(num)
 								}
 								.None => {
-									if SliceIsAllAsciiSpace(vSlice) {
-										CellValue.Empty
-									} else {
+									if !SliceIsAllAsciiSpace(vSlice) {
 										return .Err(XlsxError.New(
 											.InvalidNumber,
 											"invalid numeric cell value: " + String.FromBytes(vSlice),

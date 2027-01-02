@@ -1,6 +1,6 @@
 [package]
 name = "xlsx"
-version = "0.1.6"
+version = "0.1.7"
 lin = ">=0.22.0"
 entry = "src"
 description = "Pure-Lin OOXML .xlsx reader and writer with sparse cell storage, sharedStrings deduplication, and bounded ZIP/XML parsing."

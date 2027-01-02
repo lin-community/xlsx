@@ -230,7 +230,9 @@ fun AppendXmlTextEscapedChecked(sb: StringBuilder, s: String, label: String) -> 
 			.Err(e) => return .Err(MapXmlError(e, label))
 		}
 	}
-	if runStart < n {
+	if runStart == 0 {
+		sb.Append(s)
+	} else if runStart < n {
 		sb.Append(s[runStart..n])
 	}
 	.Ok(.())

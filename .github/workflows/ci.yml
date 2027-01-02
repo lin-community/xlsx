@@ -52,20 +52,32 @@ jobs:
         run: lin fmt --check .
 
       - name: Static check
-        run: lin check --deny-warnings .
+        run: lin check --deny-warnings --include-tests .
 
       - name: Run tests
         run: lin test --no-cache -v .
+
+      - name: Run optimized tests
+        run: lin test --no-cache --opt speed .
 
       - name: Run tests with race detector
         if: runner.os == 'Linux'
         run: lin test --no-cache --race -v .
 
-      - name: Pure-Lin boundary scan
+      - name: Pure-Lin boundary and <=600L scan
         if: runner.os == 'Linux'
         shell: bash
         run: |
+          set -euo pipefail
           if grep -rnE 'std\.ffi|core\.ffi|@Extern|@Link|curl|stty|\bunsafe\b|/Users' src --include='*.lin' --exclude='*_test.lin'; then
             echo "non-test source violates pure-Lin boundary"
             exit 1
           fi
+          for f in src/*.lin; do
+            case "$f" in *_test.lin|*_bench_test.lin) continue ;; esac
+            lines=$(wc -l < "$f")
+            if [ "$lines" -gt 600 ]; then
+              echo "ERROR: $f exceeds 600 lines ($lines)"
+              exit 1
+            fi
+          done
